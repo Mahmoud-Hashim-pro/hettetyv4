@@ -1,26 +1,17 @@
 /**
  * GET /api/ai?health=1 — live advisor health & configuration probe.
- * POST /api/ai — the app's single AI entry point.
- *
- * The browser posts a provider-neutral request here; this function holds the
- * vendor keys server-side and routes each request to the provider configured for
- * that task. Vendors are env-var config, and no key ships in the Vite bundle.
- *
- * Global env:
- *   AI_PROVIDER   gemini (default) | nvidia | openrouter | together | groq | openai
- *   AI_MODEL      override the provider's default model (Gemini default: gemini-2.5-flash)
- *   <VENDOR>_API_KEY  e.g. GEMINI_API_KEY, NVIDIA_API_KEY, GROQ_API_KEY
- *
- * Per-task routing (all optional — see _lib/router.ts):
- *   AI_TASK_CHAT_PROVIDER / _MODEL       conversational assistant
- *   AI_TASK_SEARCH_PROVIDER / _MODEL     natural-language search -> JSON
- *   AI_TASK_DESCRIBE_PROVIDER / _MODEL   listing description writer
- *   AI_TASK_BROCHURE_PROVIDER / _MODEL   brochure import (needs PDF support)
- *   AI_TASK_OCR_PROVIDER / _MODEL        registry-number extraction from a deed
+ * POST /api/ai — the app's single AI entry point with multi-key rotation,
+ *   model fallback, and automatic cross-provider failover (Gemini <-> Groq).
  */
 import type { AdvisorHealthStatus } from '../src/core/domain/entities.js';
 import { resolveFileUrls } from './_lib/fetchFile.js';
-import { resolve, buildProvider } from './_lib/router.js';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODEL,
+  GEMINI_STANDBY_MODELS,
+  getGeminiApiKeys,
+} from './_lib/gemini.js';
+import { resolveCandidates, buildProvider } from './_lib/router.js';
 import { AI_TASKS, AIRequest, Message, ProviderError, isTransientStatus } from './_lib/types.js';
 import {
   checkDistributedRateLimit,
@@ -35,15 +26,12 @@ import {
   getQueryParams,
 } from './_lib/auth.js';
 
-// Vercel rejects a body over ~4.5MB at the edge before this function runs, so a
-// larger ceiling here would just be a number that never applies. Measured on
-// production: 4.0MB passes, 4.4MB returns FUNCTION_PAYLOAD_TOO_LARGE.
 const MAX_BODY_CHARS = 4_000_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Retries transient provider failures with exponential backoff. */
-async function withRetry<T>(fn: () => Promise<T>, retries = 2, baseDelayMs = 600): Promise<T> {
+/** Fast single retry on transient provider failures before moving down the fallback chain. */
+async function withRetry<T>(fn: () => Promise<T>, retries = 1, baseDelayMs = 350): Promise<T> {
   let lastErr: any;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
@@ -56,6 +44,10 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2, baseDelayMs = 600
     }
   }
   throw lastErr;
+}
+
+function shouldTryNextModelOrProvider(status: number): boolean {
+  return isTransientStatus(status) || status === 404 || status === 402 || status === 403 || status === 415;
 }
 
 /** Rejects malformed bodies before they reach a paid provider. */
@@ -73,7 +65,7 @@ function validate(body: any): AIRequest {
       throw new ProviderError('Each message needs a non-empty `parts` array', 400);
     }
     for (const part of m.parts) {
-      if (part && 'fileUrl' in part && (typeof (part as any).fileUrl?.url !== 'string')) {
+      if (part && 'fileUrl' in part && typeof (part as any).fileUrl?.url !== 'string') {
         throw new ProviderError('`fileUrl` needs a `url` string', 400);
       }
     }
@@ -102,11 +94,24 @@ export function buildAdvisorHealthStatus(): AdvisorHealthStatus {
   const timestamp = new Date().toISOString();
 
   let hasApiKey = false;
-  let model = process.env.AI_MODEL || (providerName === 'gemini' ? 'gemini-2.5-flash' : '');
+  let model = process.env.AI_MODEL || (providerName === 'gemini' ? DEFAULT_GEMINI_MODEL : '');
   let fallbackModel: string | undefined =
     process.env.AI_FALLBACK_MODEL ||
-    (providerName === 'gemini' && model !== 'gemini-2.0-flash' ? 'gemini-2.0-flash' : undefined);
+    (providerName === 'gemini' && model !== DEFAULT_GEMINI_FALLBACK_MODEL
+      ? DEFAULT_GEMINI_FALLBACK_MODEL
+      : undefined);
   let providerErrorMsg = '';
+
+  const standbyProviders: string[] = [];
+  for (const cand of ['gemini', 'groq', 'openrouter', 'openai']) {
+    if (cand === providerName) continue;
+    try {
+      const p = buildProvider(cand);
+      standbyProviders.push(`${cand}/${p.defaultModel}`);
+    } catch {
+      // standby not configured
+    }
+  }
 
   try {
     const provider = buildProvider(providerName);
@@ -114,10 +119,16 @@ export function buildAdvisorHealthStatus(): AdvisorHealthStatus {
     model = provider.defaultModel || model;
     fallbackModel = provider.fallbackModel;
   } catch (err: any) {
-    hasApiKey = false;
-    providerErrorMsg = err?.message || 'AI provider API key is missing';
+    // Even if primary provider key isn't set, check if a standby provider (e.g. groq) IS ready!
+    if (standbyProviders.length > 0) {
+      hasApiKey = true;
+    } else {
+      hasApiKey = false;
+      providerErrorMsg = err?.message || 'AI provider API key is missing';
+    }
   }
 
+  const geminiKeyCount = providerName === 'gemini' ? getGeminiApiKeys().length : 0;
   const rateLimiterHealthy =
     process.env.NODE_ENV !== 'production' || rateLimiterBackend !== 'memory';
   const healthy = hasApiKey && rateLimiterHealthy;
@@ -132,8 +143,10 @@ export function buildAdvisorHealthStatus(): AdvisorHealthStatus {
     );
   }
   if (diagnosticParts.length === 0) {
+    const keyInfo = geminiKeyCount > 1 ? `, ${geminiKeyCount} keys` : '';
+    const standbyInfo = standbyProviders.length ? `; standby: ${standbyProviders.join(', ')}` : '';
     diagnosticParts.push(
-      `Ready on ${providerName} (${model}${fallbackModel ? `, fallback: ${fallbackModel}` : ''}) with ${rateLimiterBackend} rate limiter.`
+      `Ready on ${providerName} (${model}${keyInfo}${fallbackModel ? `, fallback: ${fallbackModel}` : ''}${standbyInfo}) with ${rateLimiterBackend} rate limiter.`
     );
   }
 
@@ -153,7 +166,6 @@ export function buildAdvisorHealthStatus(): AdvisorHealthStatus {
 export default async function handler(req: any, res: any) {
   if (req.method === 'OPTIONS') return res.status(204).end();
 
-  // Health probe: GET /api/ai?health=1
   if (req.method === 'GET') {
     const query = getQueryParams(req);
     if (query.health === '1' || query.health === 'true' || query.action === 'health') {
@@ -169,8 +181,10 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // Rate limiting & concurrency protection
-  const rawIp = (req.headers && (req.headers['x-forwarded-for'] || req.headers['x-real-ip'])) || req.socket?.remoteAddress || '127.0.0.1';
+  const rawIp =
+    (req.headers && (req.headers['x-forwarded-for'] || req.headers['x-real-ip'])) ||
+    req.socket?.remoteAddress ||
+    '127.0.0.1';
   const ip = sanitizeClientIdentifier(Array.isArray(rawIp) ? rawIp[0] : String(rawIp));
 
   let userId: string | undefined = undefined;
@@ -178,7 +192,6 @@ export default async function handler(req: any, res: any) {
   if (authHeader && String(authHeader).startsWith('Bearer ')) {
     const idToken = String(authHeader).slice(7).trim();
 
-    // 1. Verify Neon HMAC-SHA256 JWT token first
     const verifiedNeon = verifyAuthHeader(req);
     if (verifiedNeon) {
       userId = verifiedNeon.uid;
@@ -186,10 +199,8 @@ export default async function handler(req: any, res: any) {
       process.env.NODE_ENV === 'test' &&
       (idToken.startsWith('test_') || idToken.startsWith('mock_') || idToken.length < 50)
     ) {
-      // 2. Unit test harness tokens ONLY in NODE_ENV === 'test'
       userId = idToken;
     } else {
-      // 3. Bridge: verify RS256 Firebase ID token if valid, else reject cleanly with 401
       const fbUser = await verifyFirebaseIdTokenLightweight(idToken);
       if (fbUser) {
         userId = fbUser.uid;
@@ -204,7 +215,6 @@ export default async function handler(req: any, res: any) {
     userId = String(req.headers['x-user-id']);
   }
 
-  // Concurrency guard per client IP (max 5 simultaneous active requests)
   if (!acquireConcurrencySlot(ip, 5)) {
     return res.status(429).json({
       error: 'Too many concurrent AI requests. Please wait a moment before trying again.',
@@ -219,7 +229,6 @@ export default async function handler(req: any, res: any) {
     }
     const parsed = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body;
 
-    // Multi-tier distributed rate limit check (IP + User ID + Task)
     const rateLimit = await checkDistributedRateLimit({
       ip,
       userId,
@@ -228,40 +237,71 @@ export default async function handler(req: any, res: any) {
     if (!rateLimit.allowed) {
       res.setHeader('Retry-After', String(rateLimit.retryAfterSeconds));
       return res.status(429).json({
-        error: rateLimit.reason ? `Rate limit exceeded: ${rateLimit.reason}` : 'Too many AI requests. Please wait a moment before trying again.',
+        error: rateLimit.reason
+          ? `Rate limit exceeded: ${rateLimit.reason}`
+          : 'Too many AI requests. Please wait a moment before trying again.',
         transient: true,
       });
     }
 
     const aiReq = validate(parsed);
-    // Any fileUrl becomes inline bytes here, so routing and every provider below
-    // see one shape: a message made of text and inline data.
     aiReq.contents = await resolveFileUrls(aiReq.contents, userId);
 
-    const { provider, model: primary, note } = resolve(aiReq);
+    const candidates = resolveCandidates(aiReq);
 
-    let text: string;
-    let used = primary;
-    try {
-      text = await withRetry(() => provider.generate(aiReq, primary));
-    } catch (err: any) {
-      // Still overloaded after retries — try the cheaper/stabler model once.
-      const status = err?.status ?? 0;
-      if (isTransientStatus(status) && provider.fallbackModel && provider.fallbackModel !== primary) {
-        used = provider.fallbackModel;
-        text = await withRetry(() => provider.generate(aiReq, provider.fallbackModel!), 1);
-      } else {
-        throw err;
+    let text: string | null = null;
+    let usedProvider = candidates[0].provider.name;
+    let usedModel = candidates[0].model;
+    let usedNote = candidates[0].note;
+    let lastError: any = null;
+
+    outer: for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+      const { provider, model: primary, note } = candidates[cIdx];
+      const modelQueue = [primary];
+      if (provider.fallbackModel && !modelQueue.includes(provider.fallbackModel)) {
+        modelQueue.push(provider.fallbackModel);
+      }
+      if (provider.name === 'gemini') {
+        for (const extra of GEMINI_STANDBY_MODELS) {
+          if (!modelQueue.includes(extra)) modelQueue.push(extra);
+        }
+      }
+
+      for (let mIdx = 0; mIdx < modelQueue.length; mIdx++) {
+        const modelId = modelQueue[mIdx];
+        try {
+          text = await withRetry(() => provider.generate(aiReq, modelId), mIdx === 0 ? 1 : 0);
+          usedProvider = provider.name;
+          usedModel = modelId;
+          usedNote =
+            note ||
+            (mIdx > 0 ? `fallback model -> ${modelId}` : undefined);
+          break outer;
+        } catch (err: any) {
+          lastError = err;
+          const status = err?.status ?? 0;
+          console.warn(`[api/ai] attempt failed (${provider.name}/${modelId}, HTTP ${status}):`, err?.message);
+          if (!shouldTryNextModelOrProvider(status)) {
+            throw err;
+          }
+        }
       }
     }
 
-    return res.status(200).json({ text, provider: provider.name, model: used, task: aiReq.task, note });
+    if (text === null) {
+      throw lastError || new ProviderError('All AI providers failed', 502, true);
+    }
+
+    return res.status(200).json({
+      text,
+      provider: usedProvider,
+      model: usedModel,
+      task: aiReq.task,
+      note: usedNote,
+    });
   } catch (err: any) {
     const status = err instanceof ProviderError ? err.status : 500;
-    // Misconfiguration returns 500 but is NOT worth retrying, so trust the
-    // error's own flag rather than inferring it from the status code.
     const transient = err instanceof ProviderError ? err.transient : isTransientStatus(status);
-    // Log server-side with detail; return a safe message to the browser.
     console.error('[api/ai]', status, err?.message);
     return res.status(status).json({
       error: err?.message || 'AI request failed',

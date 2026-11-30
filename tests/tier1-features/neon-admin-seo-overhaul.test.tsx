@@ -244,6 +244,11 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
     // Restore mutated env vars without disturbing unrelated runtime vars
     for (const key of [
       'GEMINI_API_KEY',
+      'GEMINI_API_KEYS',
+      'GEMINI_API_KEY_2',
+      'GEMINI_API_KEY_3',
+      'GEMINI_API_KEY_4',
+      'GROQ_API_KEY',
       'VITE_GEMINI_API_KEY',
       'AI_PROVIDER',
       'AI_MODEL',
@@ -876,26 +881,110 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
   });
 
   // =========================================================================
-  // 4. Fixed Real Estate Advisor & Gemini / Rate Limiter
+  // 4. Fixed Real Estate Advisor, Active 2026 Models & Multi-Key Failover
   // =========================================================================
-  describe('4. Fixed Real Estate Advisor, Gemini Defaults & Rate Limiter Health', () => {
-    it('defaults Gemini provider to gemini-2.5-flash (never broken gemini-3.6-flash) with gemini-2.0-flash fallback', () => {
+  describe('4. Fixed Real Estate Advisor, Active 2026 Models & Rate Limiter Health', () => {
+    it('defaults Gemini provider to active gemini-3-flash-preview with gemini-3.5-flash-lite fallback (never retired 2.0/2.5)', () => {
       process.env.GEMINI_API_KEY = 'test-gemini-key-123';
+      delete process.env.GEMINI_API_KEY_2;
+      delete process.env.GEMINI_API_KEYS;
       delete process.env.AI_MODEL;
       delete process.env.AI_FALLBACK_MODEL;
 
       const provider = createGeminiProvider();
       expect(provider.name).toBe('gemini');
-      expect(provider.defaultModel).toBe('gemini-2.5-flash');
-      expect(provider.defaultModel).not.toBe('gemini-3.6-flash');
-      expect(provider.fallbackModel).toBe('gemini-2.0-flash');
+      expect(provider.defaultModel).toBe('gemini-3-flash-preview');
+      expect(provider.defaultModel).not.toBe('gemini-2.0-flash');
+      expect(provider.defaultModel).not.toBe('gemini-2.5-flash');
+      expect(provider.fallbackModel).toBe('gemini-3.5-flash-lite');
       expect(provider.supportsPdf).toBe(true);
+    });
+
+    it('rotates automatically to GEMINI_API_KEY_2 when primary GEMINI_API_KEY hits 429 quota exhaustion', async () => {
+      process.env.GEMINI_API_KEY = 'exhausted-key-1';
+      process.env.GEMINI_API_KEY_2 = 'healthy-key-2';
+      delete process.env.AI_MODEL;
+
+      const seenKeys: string[] = [];
+      globalThis.fetch = vi.fn().mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const hdrs = (init?.headers || {}) as Record<string, string>;
+        const k = hdrs['x-goog-api-key'] || '';
+        seenKeys.push(k);
+        if (k === 'exhausted-key-1') {
+          return makeJsonResponse({ error: { code: 429, message: 'Quota exceeded' } }, 429);
+        }
+        return makeJsonResponse({
+          candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+        });
+      }) as any;
+
+      const provider = createGeminiProvider();
+      const result = await provider.generate(
+        { task: 'brochure', contents: [{ role: 'user', parts: [{ text: 'Extract' }] }] },
+        'gemini-3-flash-preview'
+      );
+
+      expect(result).toBe('{"ok":true}');
+      expect(seenKeys).toEqual(['exhausted-key-1', 'healthy-key-2']);
+    });
+
+    it('configures Groq with active qwen/qwen3.8-27b preset and fails over from Gemini 429 -> Groq cleanly via /api/ai', async () => {
+      const { createOpenAICompatibleProvider } = await import('../../api/_lib/openaiCompatible');
+      const { default: aiHandler } = await import('../../api/ai');
+
+      process.env.AI_PROVIDER = 'gemini';
+      process.env.GEMINI_API_KEY = 'quota-dead-gemini';
+      delete process.env.GEMINI_API_KEY_2;
+      process.env.GROQ_API_KEY = 'gsk_live_test_standby';
+
+      const groq = createOpenAICompatibleProvider('groq');
+      expect(groq.defaultModel).toBe('qwen/qwen3.8-27b');
+      expect(groq.defaultModel).not.toBe('llama-3.3-70b-versatile');
+
+      globalThis.fetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('generativelanguage.googleapis.com')) {
+          return makeJsonResponse({ error: { code: 429, message: 'Quota exceeded' } }, 429);
+        }
+        if (u.includes('api.groq.com')) {
+          return makeJsonResponse({
+            choices: [{ message: { content: 'Groq standby advisor response' } }],
+          });
+        }
+        return makeJsonResponse({}, 404);
+      }) as any;
+
+      let statusCode = 0;
+      let payload: any = null;
+      const res: any = {
+        status(code: number) { statusCode = code; return this; },
+        json(data: any) { payload = data; return this; },
+        setHeader: vi.fn(),
+        end: vi.fn(),
+      };
+
+      await aiHandler(
+        {
+          method: 'POST',
+          headers: { 'x-forwarded-for': '203.0.113.44' },
+          body: { task: 'chat', contents: [{ role: 'user', parts: [{ text: 'Hello' }] }] },
+        },
+        res
+      );
+
+      expect(statusCode).toBe(200);
+      expect(payload.provider).toBe('groq');
+      expect(payload.model).toBe('qwen/qwen3.8-27b');
+      expect(payload.text).toBe('Groq standby advisor response');
     });
 
     it('buildAdvisorHealthStatus() returns valid AdvisorHealthStatus including rateLimiterBackend across backends', () => {
       process.env.AI_PROVIDER = 'gemini';
       process.env.GEMINI_API_KEY = 'test-gemini-key-456';
+      process.env.GEMINI_API_KEY_2 = 'test-gemini-key-789';
+      process.env.GROQ_API_KEY = 'test-groq-standby-key';
       delete process.env.AI_MODEL;
+      delete process.env.AI_FALLBACK_MODEL;
       delete process.env.REDIS_URL;
       process.env.DATABASE_URL = 'postgresql://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require';
 
@@ -904,25 +993,32 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
       const neonHealth = buildAdvisorHealthStatus();
       expect(neonHealth.healthy).toBe(true);
       expect(neonHealth.provider).toBe('gemini');
-      expect(neonHealth.model).toBe('gemini-2.5-flash');
-      expect(neonHealth.fallbackModel).toBe('gemini-2.0-flash');
+      expect(neonHealth.model).toBe('gemini-3-flash-preview');
+      expect(neonHealth.fallbackModel).toBe('gemini-3.5-flash-lite');
       expect(neonHealth.hasApiKey).toBe(true);
       expect(neonHealth.rateLimiterBackend).toBe('neon_postgres');
       expect(typeof neonHealth.timestamp).toBe('string');
       expect(neonHealth.diagnostics).toContain('neon_postgres');
+      expect(neonHealth.diagnostics).toContain('2 keys');
+      expect(neonHealth.diagnostics).toContain('groq/qwen/qwen3.8-27b');
 
-      // When neither Redis nor Neon is configured, reports 'memory' backend
+      // When neither Redis/Neon nor any AI keys are configured, reports unconfigured cleanly
       delete process.env.DATABASE_URL;
       delete process.env.POSTGRES_URL;
       delete process.env.NEON_DATABASE_URL;
       delete process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEYS;
+      delete process.env.GEMINI_API_KEY_2;
+      delete process.env.GEMINI_API_KEY_3;
+      delete process.env.GEMINI_API_KEY_4;
+      delete process.env.GROQ_API_KEY;
       delete process.env.VITE_GEMINI_API_KEY;
 
       const unconfiguredHealth = buildAdvisorHealthStatus();
       expect(unconfiguredHealth.healthy).toBe(false);
       expect(unconfiguredHealth.hasApiKey).toBe(false);
       expect(unconfiguredHealth.rateLimiterBackend).toBe('memory');
-      expect(unconfiguredHealth.model).toBe('gemini-2.5-flash');
+      expect(unconfiguredHealth.model).toBe('gemini-3-flash-preview');
     });
 
     it('RealEstateAdvisor responds immediately with intelligent Egyptian market advisory fallback when /api/ai returns HTTP 500 config error', async () => {

@@ -284,6 +284,15 @@ describe('Tier 2 — AI Rate Limiter & Concurrency Protection', () => {
 
     it('P1-AIAuthVerification: verifies Bearer token and rejects unverified spoofed client x-user-id in production', async () => {
       const { default: aiHandler } = await import('../../api/ai');
+      const prevG1 = process.env.GEMINI_API_KEY;
+      const prevG2 = process.env.GEMINI_API_KEY_2;
+      const prevGKeys = process.env.GEMINI_API_KEYS;
+      const prevGroq = process.env.GROQ_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEY_2;
+      delete process.env.GEMINI_API_KEYS;
+      delete process.env.GROQ_API_KEY;
+      try {
 
       let statusRes = 0;
       let jsonRes: any = null;
@@ -334,6 +343,12 @@ describe('Tier 2 — AI Rate Limiter & Concurrency Protection', () => {
         expect(jsonRes.error).toContain('Unauthorized');
       } finally {
         process.env.NODE_ENV = prevEnv;
+      }
+      } finally {
+        if (prevG1 !== undefined) process.env.GEMINI_API_KEY = prevG1; else delete process.env.GEMINI_API_KEY;
+        if (prevG2 !== undefined) process.env.GEMINI_API_KEY_2 = prevG2; else delete process.env.GEMINI_API_KEY_2;
+        if (prevGKeys !== undefined) process.env.GEMINI_API_KEYS = prevGKeys; else delete process.env.GEMINI_API_KEYS;
+        if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq; else delete process.env.GROQ_API_KEY;
       }
     });
   });

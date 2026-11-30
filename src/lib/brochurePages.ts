@@ -44,11 +44,11 @@ export interface PickedPages {
   approxBytes: number;
 }
 
-/** Rendered wide enough for a floor-plan table to stay legible. */
-const RENDER_WIDTH = 1400;
-const JPEG_QUALITY = 0.82;
+/** Rendered wide enough for a floor-plan table to stay legible while keeping uploads fast. */
+const RENDER_WIDTH = 1200;
+const JPEG_QUALITY = 0.78;
 /** Comfortably inside the ~4.5MB request-body limit once base64 is counted. */
-const BUDGET_BYTES = Math.floor(2.6 * 1024 * 1024);
+const BUDGET_BYTES = Math.floor(2.0 * 1024 * 1024);
 
 /** pdf.js is ~1MB; it is only ever needed when someone imports a brochure. */
 async function loadPdfJs() {
@@ -75,7 +75,7 @@ function dataUrlBytes(dataUrl: string): number {
  *
  * @param maxPages hard ceiling on pages rendered, whatever the budget allows.
  */
-export async function pickBrochurePages(file: File, maxPages = 12): Promise<PickedPages> {
+export async function pickBrochurePages(file: File, maxPages = 8): Promise<PickedPages> {
   const pdfjs = await loadPdfJs();
   const buf = await file.arrayBuffer();
   const doc = await pdfjs.getDocument({ data: buf }).promise;

@@ -461,8 +461,14 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
         contents: [{ role: 'user', parts: [ { text: prompt }, ...(fileParts as any[]) ] }],
         config: { responseMimeType: 'application/json' },
       });
-      const raw = (response.text || '').trim().replace(/^```json\s*/i, '').replace(/```$/, '').trim();
-      const parsed = JSON.parse(raw);
+      const raw = (response.text || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/, '')
+        .trim();
+      const rawParsed = JSON.parse(raw);
+      const parsed = Array.isArray(rawParsed) ? rawParsed[0] : rawParsed;
       // Drop prototype-polluting keys and coerce values defensively — a brochure is
       // untrusted input, and a NaN / over-long value would be rejected by the
       // security rules and lose the whole submission.

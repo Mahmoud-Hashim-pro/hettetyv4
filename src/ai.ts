@@ -12,8 +12,9 @@ import type { AdvisorFinancialProfile } from './types';
 import type { AdvisorHealthStatus } from './core/domain/entities';
 import { getAuthToken } from './infrastructure/neon/NeonClient';
 
-/** Request timeout ceiling so browser calls to /api/ai never hang indefinitely. */
-const AI_REQUEST_TIMEOUT_MS = 25_000;
+/** Request timeout ceilings so browser calls to /api/ai match serverless budget cleanly. */
+const AI_REQUEST_TIMEOUT_MS = 28_000;
+const AI_HEAVY_REQUEST_TIMEOUT_MS = 58_000;
 const AI_HEALTH_TIMEOUT_MS = 10_000;
 
 /** JSON-Schema type names, replacing the vendor SDK's `Type` enum. */
@@ -205,10 +206,14 @@ export async function checkAdvisorHealth(): Promise<AdvisorHealthStatus> {
   }
 }
 
-/** Posts one request to our serverless AI route with a hard 25s AbortController timeout. */
+/** Posts one request to our serverless AI route with a task-aware AbortController timeout. */
 export async function generateContent(params: GenerateParams): Promise<GenerateResult> {
+  const timeoutMs =
+    params.task === 'brochure' || params.task === 'ocr'
+      ? AI_HEAVY_REQUEST_TIMEOUT_MS
+      : AI_REQUEST_TIMEOUT_MS;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS) : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
   let res: Response;
   try {
@@ -228,7 +233,7 @@ export async function generateContent(params: GenerateParams): Promise<GenerateR
   } catch (err: any) {
     if (err?.name === 'AbortError') {
       throw new AIRequestError(
-        `AI request timed out after ${Math.round(AI_REQUEST_TIMEOUT_MS / 1000)}s`,
+        `AI request timed out after ${Math.round(timeoutMs / 1000)}s`,
         408,
         true
       );

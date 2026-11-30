@@ -22,7 +22,6 @@ import {
 } from './_lib/rateLimiter.js';
 import {
   verifyAuthHeader,
-  verifyFirebaseIdTokenLightweight,
   getQueryParams,
 } from './_lib/auth.js';
 
@@ -201,15 +200,10 @@ export default async function handler(req: any, res: any) {
     ) {
       userId = idToken;
     } else {
-      const fbUser = await verifyFirebaseIdTokenLightweight(idToken);
-      if (fbUser) {
-        userId = fbUser.uid;
-      } else {
-        return res.status(401).json({
-          error: 'Unauthorized: Invalid or expired auth token.',
-          transient: false,
-        });
-      }
+      return res.status(401).json({
+        error: 'Unauthorized: Invalid or expired auth token.',
+        transient: false,
+      });
     }
   } else if (process.env.NODE_ENV === 'test' && req.headers?.['x-user-id']) {
     userId = String(req.headers['x-user-id']);

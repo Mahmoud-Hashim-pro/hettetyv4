@@ -88,9 +88,8 @@ describe('Tier 5 — Copy the product can actually back up', () => {
     expect(TRANSLATIONS.ar.about_mission_desc).not.toContain('توثيق موثوق');
   });
 
-  it('has no mock that fabricates a verification verdict', () => {
-    const text = src('mockApi.ts');
-    expect(text).not.toContain('uploadDocument');
-    expect(text).not.toContain('isValid');
+  it('has no mock API module fabricating a verification verdict', () => {
+    expect(() => src('mockApi.ts')).toThrow();
+    expect(src('components/CookieConsent.tsx')).not.toContain('mockApi');
   });
 });

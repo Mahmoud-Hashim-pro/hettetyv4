@@ -1,6 +1,6 @@
 /**
  * HETTETY v4 — Neon Serverless Authentication API (/api/auth)
- * Actions: register | login | logout | me | oauth-sync | update-profile
+ * Actions: register | login | logout | me | update-profile
  */
 
 import crypto from 'crypto';
@@ -26,7 +26,6 @@ import {
   extractBearerToken,
   verifyAuthHeader,
   verifyAuthHeaderAsync,
-  verifyFirebaseIdTokenLightweight,
   getQueryParams,
   getJsonBody,
 } from './_lib/auth.js';
@@ -291,132 +290,7 @@ export default async function handler(req: any, res: any) {
     }
 
     // ------------------------------------------------------------------------
-    // 3. OAUTH-SYNC (Bridge Google / Firebase OAuth users into Neon Auth)
-    // ------------------------------------------------------------------------
-    if (action === 'oauth-sync') {
-      if (req.method !== 'POST') {
-        return res.status(405).json({ error: 'Use POST for oauth-sync.' });
-      }
-
-      const rawIdToken =
-        (typeof body.idToken === 'string' && body.idToken.trim()) || extractBearerToken(req) || '';
-      const existingNeon = verifyAuthHeader(req);
-
-      let verifiedEmail = '';
-      let verifiedUid = '';
-      let verifiedName = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
-      let verifiedAvatar = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim().slice(0, 500) : '';
-
-      if (existingNeon) {
-        verifiedEmail = existingNeon.email;
-        verifiedUid = existingNeon.uid;
-      } else if (rawIdToken) {
-        const fbVerified = await verifyFirebaseIdTokenLightweight(rawIdToken);
-        if (fbVerified && fbVerified.email) {
-          verifiedEmail = fbVerified.email;
-          verifiedUid = fbVerified.uid;
-          if (!verifiedName && fbVerified.name) verifiedName = fbVerified.name;
-          if (!verifiedAvatar && fbVerified.avatarUrl) verifiedAvatar = fbVerified.avatarUrl;
-        } else if (process.env.NODE_ENV === 'production') {
-          return res.status(401).json({
-            error: 'UNAUTHORIZED: Invalid or expired OAuth ID token.',
-          });
-        }
-      }
-
-      // In production, NEVER mint a session without cryptographic proof of identity
-      if (!verifiedEmail) {
-        if (process.env.NODE_ENV === 'production') {
-          return res.status(401).json({
-            error: 'UNAUTHORIZED: A valid verified ID token is required for oauth-sync in production.',
-          });
-        }
-        const devEmail = normalizeEmail(body.email);
-        if (!EMAIL_REGEX.test(devEmail)) {
-          return res.status(400).json({ error: 'INVALID_EMAIL: Valid email is required.' });
-        }
-        verifiedEmail = devEmail;
-        verifiedUid = String(body.uid || body.id || `usr_${crypto.randomUUID()}`).trim();
-      }
-
-      const existing = await findUserByEmail(verifiedEmail);
-      const nowIso = new Date().toISOString();
-      const displayName = verifiedName || existing?.name || verifiedEmail.split('@')[0] || 'User';
-      const avatarUrl = verifiedAvatar || existing?.avatar_url || null;
-      const effectiveRole = resolveEffectiveRole(verifiedEmail, existing?.role);
-
-      if (existing?.is_suspended) {
-        return res.status(403).json({ error: 'ACCOUNT_SUSPENDED: This account has been suspended.' });
-      }
-
-      let savedRow: Record<string, any>;
-      if (isNeonConfigured()) {
-        await ensureNeonSchema();
-        const sql = getNeonSql();
-        if (existing) {
-          const updated = (await sql`
-            UPDATE users
-            SET name = ${displayName},
-                avatar_url = COALESCE(${avatarUrl}, avatar_url),
-                role = ${effectiveRole},
-                last_login_at = ${nowIso}::timestamptz
-            WHERE id = ${existing.id}
-            RETURNING *
-          `) as Record<string, any>[];
-          savedRow = updated[0];
-        } else {
-          const newId = verifiedUid || `usr_${crypto.randomUUID()}`;
-          const inserted = (await sql`
-            INSERT INTO users (
-              id, email, name, phone, role, kyc_status, is_suspended,
-              avatar_url, preferences, created_at, last_login_at
-            )
-            VALUES (
-              ${newId}, ${verifiedEmail}, ${displayName}, ${String(body.phone || '').slice(0, 40)},
-              ${effectiveRole}, 'unverified', FALSE, ${avatarUrl}, '',
-              ${nowIso}::timestamptz, ${nowIso}::timestamptz
-            )
-            ON CONFLICT (email) DO UPDATE
-            SET name = EXCLUDED.name,
-                avatar_url = COALESCE(EXCLUDED.avatar_url, users.avatar_url),
-                role = ${effectiveRole},
-                last_login_at = NOW()
-            RETURNING *
-          `) as Record<string, any>[];
-          savedRow = inserted[0];
-        }
-      } else {
-        const targetId = existing?.id || verifiedUid || `usr_${crypto.randomUUID()}`;
-        savedRow = {
-          ...(existing || {}),
-          id: targetId,
-          email: verifiedEmail,
-          name: displayName,
-          phone: existing?.phone || String(body.phone || '').slice(0, 40),
-          role: effectiveRole,
-          kyc_status: existing?.kyc_status || 'unverified',
-          is_suspended: false,
-          avatar_url: avatarUrl,
-          preferences: existing?.preferences || '',
-          created_at: existing?.created_at || nowIso,
-          last_login_at: nowIso,
-        };
-        devMemoryStore.users.set(targetId, savedRow);
-      }
-
-      const sanitized = sanitizeUserRow(savedRow);
-      const { token } = await createSessionForUser(sanitized);
-
-      return res.status(200).json({
-        success: true,
-        token,
-        user: sanitized,
-        superAdminEmailsCount: SUPER_ADMIN_EMAILS.length,
-      });
-    }
-
-    // ------------------------------------------------------------------------
-    // 4. ME (Get Current Authenticated Profile)
+    // 3. ME (Get Current Authenticated Profile)
     // ------------------------------------------------------------------------
     if (action === 'me') {
       const auth = await verifyAuthHeaderAsync(req);

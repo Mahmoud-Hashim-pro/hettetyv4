@@ -99,17 +99,13 @@ const fileToDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
 });
 
 /**
- * Uploads media to Firebase Storage and returns its public URL.
- * Media used to be stored as base64 data-URLs directly inside the Firestore
- * property document, which blows past Firestore's 1MB document limit as soon
- * as a few photos are attached — the listing save would simply fail.
+ * Uploads media to Neon Object Storage (via the storage adapter) and returns its public URL.
+ * When S3 Object Storage isn't configured, we compress down to inline data URLs
+ * so small listings still save cleanly without failing.
  */
-// On the free Spark plan Storage isn't enabled and uploadBytes can hang for a
-// long time before failing, so an upload is raced against a deadline. The
-// deadline has to scale with the file: a flat 8s is fine for probing whether a
-// bucket exists but guarantees failure for a 10MB deed on a mobile connection,
-// and the base64 fallback it drops into cannot hold one anyway.
-const STORAGE_PROBE_MS = 8000;                       // enough to learn the bucket is missing
+// When Object Storage isn't configured uploadBytes can take a moment to fail, so
+// an upload is raced against a deadline scaled to the file size.
+const STORAGE_PROBE_MS = 8000;                       // enough to learn storage is unavailable
 const STORAGE_MS_PER_MB = 20000;                     // ~0.4 Mbps floor, generous for 3G
 export const uploadDeadline = (bytes: number) =>
   STORAGE_PROBE_MS + Math.ceil(bytes / (1024 * 1024)) * STORAGE_MS_PER_MB;
@@ -120,47 +116,34 @@ const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error('storage-timeout')), ms)),
   ]);
 
-/** A timeout means a slow network, not a missing bucket. */
+/** A timeout means a slow network, not missing object storage. */
 const isMissingBucket = (err: unknown) => (err as Error)?.message !== 'storage-timeout';
 
 const uploadToStorage = async (file: Blob, originalName: string) => {
   const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80);
-  // The uid segment is what lets storage.rules authorise the owner to delete this
-  // object later. Objects uploaded before this existed sit at the flat prefix and
-  // can only be swept with the Admin SDK.
   const uid = auth.currentUser?.uid || 'anonymous';
   const storageRef = ref(storage, `properties/${uid}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName}`);
   await withTimeout(uploadBytes(storageRef, file), uploadDeadline(file.size));
   return getDownloadURL(storageRef);
 };
 
-// Firebase Storage requires the Blaze plan on newer projects. When it isn't
-// enabled the upload fails, so we fall back to the legacy approach of storing
-// heavily-compressed base64 data URLs inside the Firestore document itself.
-// Remembered for the session so we don't pay a failed request per file.
+// Remember when Neon Object Storage S3 isn't configured for the session so we fall
+// back to heavily-compressed inline data URLs without paying a failed request per file.
 let storageUnavailable = false;
 
 const isDataUrl = (s: string) => s.startsWith('data:');
 
-// ~110KB of base64 per image; capped so the property document (which also
-// duplicates the first image in imageUrl) stays under Firestore's 1MB limit.
 const FALLBACK_MAX_IMAGES = 6;
-// Firestore's isValidProperty caps images[] and panoramas[] at 20 each — exceeding
-// it rejects the whole listing, so the UI must never let it happen.
 const MAX_MEDIA_ITEMS = 20;
-// Firestore's isValidProperty caps legalDocs and paymentPlans at 10 each.
 const MAX_LEGAL_DOCS = 10;
 const MAX_PAYMENT_PLANS = 10;
 const FALLBACK_VIDEO_LIMIT = 500 * 1024;
-// Must stay under storage.rules' 80MB ceiling for video/*.
 const MAX_VIDEO_BYTES = 80 * 1024 * 1024;
 // Vercel rejects a serverless request body over ~4.5MB at the edge, before the
 // function runs — measured on production: 4.0MB passes, 4.4MB returns
 // FUNCTION_PAYLOAD_TOO_LARGE. base64 costs 4/3, and the prompt rides along, so
 // this is what actually fits.
 const MAX_AI_FILE_BYTES = Math.floor(2.8 * 1024 * 1024);
-// storage.rules accepts a PDF up to 15MB, and the function fetches it itself, so
-// the inbound-body cap does not apply to anything sent this way.
 const MAX_AI_VIA_STORAGE_BYTES = 15 * 1024 * 1024;
 
 /**
@@ -200,28 +183,26 @@ const fitForAI = async (file: File): Promise<{ file: File } | { tooBig: number }
 
 const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
 
-// Storage hosts the file, so quality is bounded by what a phone will download,
-// not by Firestore's 1MB document limit. storage.rules allows 15MB per image.
+// Storage hosts the file cleanly at high quality.
 const STORAGE_COMPRESSION = { maxSizeMB: 2.5, maxWidthOrHeight: 2560, useWebWorker: true };
 // A 360 photo is stretched around a whole sphere, so 2560px across leaves only
 // about seven pixels per degree — visibly soft. These get their own budget.
 const PANORAMA_COMPRESSION = { maxSizeMB: 6, maxWidthOrHeight: 5120, useWebWorker: true };
-// Only reachable when Storage is unavailable: base64 has to fit inside the
-// Firestore document alongside everything else.
-const FIRESTORE_COMPRESSION = { maxSizeMB: 0.08, maxWidthOrHeight: 800, useWebWorker: true };
+// Only reachable when Neon Object Storage S3 is unavailable: smaller inline payload.
+const INLINE_IMAGE_COMPRESSION = { maxSizeMB: 0.08, maxWidthOrHeight: 800, useWebWorker: true };
 
-/** Compresses and stores an image, preferring Storage with a base64 fallback. */
+/** Compresses and stores an image, preferring Object Storage with an inline fallback. */
 const storeImage = async (file: File, options = STORAGE_COMPRESSION): Promise<string> => {
   if (!storageUnavailable) {
     try {
       const compressed = await imageCompression(file, options);
       return await uploadToStorage(compressed, file.name);
     } catch (err) {
-      console.warn('Storage upload failed — falling back to inline base64 (Storage needs the Blaze plan)', err);
+      console.warn('Object storage upload failed — falling back to inline base64', err);
       if (isMissingBucket(err)) storageUnavailable = true;
     }
   }
-  const compressed = await imageCompression(file, FIRESTORE_COMPRESSION);
+  const compressed = await imageCompression(file, INLINE_IMAGE_COMPRESSION);
   return fileToDataUrl(compressed);
 };
 
@@ -675,8 +656,8 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
     }
     if (skippedForSize) {
       alert(isRtl
-        ? `الحد الأقصى ${FALLBACK_MAX_IMAGES} صور للعقار الواحد حاليًا (تم تخطي ${skippedForSize}). لرفع صور أكثر وبجودة أعلى فعّل خطة Blaze في Firebase.`
-        : `Max ${FALLBACK_MAX_IMAGES} photos per listing for now (${skippedForSize} skipped). Enable the Firebase Blaze plan for more photos at higher quality.`);
+        ? `الحد الأقصى ${FALLBACK_MAX_IMAGES} صور للعقار الواحد بدون التخزين السحابي (تم تخطي ${skippedForSize}). فعّل Neon Object Storage (S3) في السيرفر لرفع صور أكثر وبجودة أعلى.`
+        : `Max ${FALLBACK_MAX_IMAGES} photos per listing without Object Storage (${skippedForSize} skipped). Configure Neon Object Storage (S3) for more photos at higher quality.`);
     }
     setUploadProgress(100);
     setTimeout(() => setUploading(false), 400);

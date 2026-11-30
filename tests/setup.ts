@@ -68,8 +68,6 @@ vi.mock('../src/firebase', () => {
     },
     db: {},
     storage: {},
-    googleProvider: {},
-    signInWithPopup: vi.fn(),
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
     signOut: vi.fn(),

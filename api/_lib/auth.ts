@@ -4,8 +4,6 @@
  */
 
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type { AdminRole } from '../../src/core/domain/entities.js';
 import { isNeonConfigured, getNeonSql, ensureNeonSchema, devMemoryStore } from './neon.js';
 
@@ -218,99 +216,10 @@ export function verifyAuthHeader(req: any): VerifiedAuthUser | null {
   return verifyAuthToken(token);
 }
 
-// ----------------------------------------------------------------------------
-// Lightweight Google/Firebase RS256 ID Token Verification (OAuth Sync Bridge)
-// ----------------------------------------------------------------------------
-
-const GOOGLE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
-
-function resolveFirebaseProjectId(): string {
-  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  if (process.env.GOOGLE_CLOUD_PROJECT) return process.env.GOOGLE_CLOUD_PROJECT;
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (parsed?.projectId) return String(parsed.projectId);
-    }
-  } catch {
-    // ignore missing config
-  }
-  return 'gen-lang-client-0748002195';
-}
-
-async function fetchGooglePublicCerts(): Promise<Record<string, string>> {
-  if (cachedGoogleCerts && Date.now() < cachedGoogleCerts.expiresAt) {
-    return cachedGoogleCerts.certs;
-  }
-  const res = await fetch(GOOGLE_CERTS_URL, { signal: AbortSignal.timeout(5000) });
-  if (!res.ok) throw new Error(`Failed to fetch Google x509 certs (${res.status})`);
-  const certs = (await res.json()) as Record<string, string>;
-  const cacheControl = res.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 300_000;
-  cachedGoogleCerts = { certs, expiresAt: Date.now() + ttlMs };
-  return certs;
-}
-
-/**
- * Cryptographically verifies a Firebase RS256 ID token against Google's official x509 certs
- * without requiring FIREBASE_SERVICE_ACCOUNT_KEY. Rejects non-RS256/malformed tokens immediately.
- */
-export async function verifyFirebaseIdTokenLightweight(
-  idToken: string
-): Promise<{ uid: string; email: string; name?: string; avatarUrl?: string } | null> {
-  if (!idToken || typeof idToken !== 'string') return null;
-  const parts = idToken.split('.');
-  if (parts.length !== 3) return null;
-
-  try {
-    const header = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
-    if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
-
-    const payload = JSON.parse(base64UrlDecode(parts[1]).toString('utf8'));
-    const projectId = resolveFirebaseProjectId();
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    if (
-      !payload ||
-      payload.aud !== projectId ||
-      payload.iss !== `https://securetoken.google.com/${projectId}` ||
-      typeof payload.exp !== 'number' ||
-      payload.exp <= nowSec ||
-      typeof payload.sub !== 'string' ||
-      !payload.sub
-    ) {
-      return null;
-    }
-
-    const certs = await fetchGooglePublicCerts();
-    const certPem = certs[header.kid];
-    if (!certPem) return null;
-
-    const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
-    const signature = base64UrlDecode(parts[2]);
-    const valid = crypto.verify('RSA-SHA256', signingInput, certPem, signature);
-    if (!valid) return null;
-
-    return {
-      uid: payload.sub,
-      email: normalizeEmail(payload.email || ''),
-      name: typeof payload.name === 'string' ? payload.name : undefined,
-      avatarUrl: typeof payload.picture === 'string' ? payload.picture : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Full async authentication resolver:
  * 1. Verifies Neon HMAC-SHA256 JWT + checks session revocation & suspension in Neon/dev store.
- * 2. Falls back to verifying an RS256 Firebase ID token (for OAuth bridge during migration).
- * 3. In NODE_ENV === 'test', accepts explicit test tokens (`test_*` / `admin-test-token`) cleanly.
+ * 2. In NODE_ENV === 'test', accepts explicit test tokens (`test_*` / `admin-test-token`) cleanly.
  */
 export async function verifyAuthHeaderAsync(req: any): Promise<VerifiedAuthUser | null> {
   const token = extractBearerToken(req);
@@ -374,33 +283,6 @@ export async function verifyAuthHeaderAsync(req: any): Promise<VerifiedAuthUser 
       role,
       isAdmin: isAdmin || isSuperAdmin,
       isSuperAdmin,
-    };
-  }
-
-  // 3. Bridge: cryptographically verified Firebase RS256 ID token
-  const fb = await verifyFirebaseIdTokenLightweight(token);
-  if (fb && fb.email) {
-    let dbRole: string | null = null;
-    if (isNeonConfigured()) {
-      try {
-        await ensureNeonSchema();
-        const sql = getNeonSql();
-        const rows = (await sql`
-          SELECT role, is_suspended FROM users WHERE id = ${fb.uid} OR LOWER(email) = ${fb.email} LIMIT 1
-        `) as Record<string, any>[];
-        if (rows[0]?.is_suspended) return null;
-        dbRole = rows[0]?.role || null;
-      } catch {
-        // fallback to email role check
-      }
-    }
-    const role = resolveEffectiveRole(fb.email, dbRole);
-    const flags = computeRoleFlags(fb.email, role);
-    return {
-      uid: fb.uid,
-      email: fb.email,
-      role,
-      ...flags,
     };
   }
 

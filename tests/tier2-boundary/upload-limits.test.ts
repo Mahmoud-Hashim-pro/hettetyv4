@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { uploadDeadline } from '../../src/components/add-listing-page';
 
 const wizard = readFileSync(resolve(__dirname, '../../src/components/add-listing-page.tsx'), 'utf-8');
-const storageRules = readFileSync(resolve(__dirname, '../../storage.rules'), 'utf-8');
+const neonStorageLib = readFileSync(resolve(__dirname, '../../api/_lib/storage.ts'), 'utf-8');
 
 describe('Tier 2 — Upload limits match what Storage will actually accept', () => {
   it('gives a large file enough time to finish uploading', () => {
@@ -29,8 +29,8 @@ describe('Tier 2 — Upload limits match what Storage will actually accept', () 
     expect(unguarded).toEqual([]);
   });
 
-  it('keeps the client video cap at or under the Storage rule', () => {
-    expect(storageRules).toContain('80 * 1024 * 1024');
+  it('keeps the client video cap at or under the Storage limit', () => {
+    expect(neonStorageLib).toContain('80 * 1024 * 1024');
     expect(wizard).toContain('const MAX_VIDEO_BYTES = 80 * 1024 * 1024;');
     expect(wizard).not.toContain('Video must be under 50MB');
   });
@@ -53,7 +53,7 @@ describe('Tier 2 — Upload limits match what Storage will actually accept', () 
     expect(Number(pano![1])).toBeGreaterThan(Number(flat![1]));
   });
 
-  it('caps attachments where the Firestore rules cap them', () => {
+  it('caps attachments cleanly on listing forms', () => {
     expect(wizard).toContain('const MAX_MEDIA_ITEMS = 20;');
     expect(wizard).toContain('const MAX_LEGAL_DOCS = 10;');
     expect(wizard).toContain('const MAX_PAYMENT_PLANS = 10;');
@@ -61,6 +61,6 @@ describe('Tier 2 — Upload limits match what Storage will actually accept', () 
 
   it('accepts PDFs for the property documents', () => {
     expect(wizard).toContain('accept="image/*,application/pdf"');
-    expect(storageRules).toContain("request.resource.contentType == 'application/pdf'");
+    expect(neonStorageLib).toContain("'application/pdf'");
   });
 });

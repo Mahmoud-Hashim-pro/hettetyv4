@@ -2,9 +2,7 @@ export const INITIAL_ENTITY_DATA = {
   shortDescription: "HETTETY is a premium real estate platform powered by AI, offering verified listings, 3D tours, and legal assistance."
 };
 
-// Single source of truth for privileged accounts.
-// IMPORTANT: must stay in sync with isSuperAdmin() in firestore.rules,
-// otherwise registration for these accounts is rejected by security rules.
+// Single source of truth for privileged accounts enforced by Neon Auth / API RBAC.
 export const SUPER_ADMIN_EMAILS = [
   'abdallahahmedpilot2426@gmail.com',
   'marwaneltaweel0@gmail.com',
@@ -32,9 +30,6 @@ export const TRANSLATIONS = {
     auth_signup_btn: "Sign Up",
     auth_no_account: "Don't have an account?",
     auth_has_account: "Already have an account?",
-    auth_or_continue: "Or continue with",
-    auth_google: "Google",
-    auth_apple: "Apple",
     auth_pass_req: "Min 8 chars & 1 special char.",
     auth_pass_weak: "Weak",
     auth_pass_fair: "Fair",
@@ -280,9 +275,6 @@ export const TRANSLATIONS = {
     auth_signup_btn: "إنشاء حساب",
     auth_no_account: "ليس لديك حساب؟",
     auth_has_account: "لديك حساب بالفعل؟",
-    auth_or_continue: "أو المتابعة باستخدام",
-    auth_google: "جوجل",
-    auth_apple: "آبل",
     auth_pass_req: "8 أحرف على الأقل ورمز خاص.",
     auth_pass_weak: "ضعيف",
     auth_pass_fair: "مقبول",

@@ -8,7 +8,6 @@ import { MOCK_TEST_PROPERTIES } from '../helpers/fixtures';
 import { ContactPage } from '../../src/features/contact/ContactPage';
 import { AuthForm } from '../../src/features/auth/AuthForm';
 import { PaymentPage } from '../../src/features/checkout/PaymentPage';
-import { HomeInstallmentEstimatorSection } from '../../src/features/home/HomeExperienceSections';
 import { PropertyDetailPage } from '../../src/features/properties/pages/PropertyDetailPage';
 import { pricePerSqm } from '../../src/shared/utils/propertyFormatters';
 
@@ -19,9 +18,12 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
     window.location.hash = '';
   });
 
-  it('Home Page renders Hero Quick-Discovery bar, Egypt Corridors Explorer, Installment Estimator, and Spotlight Banner', () => {
+  it('Home Page renders Hero Quick-Discovery bar, Egypt Corridors Explorer, and Spotlight Banner without the removed Installment Estimator', () => {
     vi.spyOn(firebase, 'getDocs').mockResolvedValue({ docs: [] } as any);
     render(<App />);
+
+    expect(screen.queryByText(/Estimate Your Monthly Installment/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/احسب قسطك التقديري/i)).not.toBeInTheDocument();
 
     // Hero Quick-Discovery search input
     const quickInput = screen.getByLabelText(/Search properties by keyword/i);
@@ -33,28 +35,7 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
     expect(window.location.hash).toBe('#listings');
   });
 
-  it('Home Installment Estimator updates live monthly payment smoothly without NaN', () => {
-    const onBrowse = vi.fn();
-    const onAdvisor = vi.fn();
-    render(
-      <HomeInstallmentEstimatorSection
-        isRtl={false}
-        onBrowseListings={onBrowse}
-        onOpenAdvisor={onAdvisor}
-      />
-    );
-
-    const sliders = screen.getAllByRole('slider');
-    expect(sliders.length).toBeGreaterThanOrEqual(3);
-    fireEvent.change(sliders[0], { target: { value: '12000000' } });
-    fireEvent.change(sliders[1], { target: { value: '20' } });
-    fireEvent.change(sliders[2], { target: { value: '8' } });
-
-    expect(screen.queryByText(/\bNaN\b/)).not.toBeInTheDocument();
-    expect(screen.getByText(/100,000/)).toBeInTheDocument();
-  });
-
-  it('AuthForm renders split-pane luxury layout, password toggle, and zero Firebase UI strings', async () => {
+  it('AuthForm renders split-pane luxury layout, password toggle, zero Google OAuth button, and zero Firebase UI strings', async () => {
     vi.spyOn(firebase, 'signInWithEmailAndPassword').mockRejectedValueOnce(
       Object.assign(new Error('operation not allowed'), { code: 'auth/operation-not-allowed' })
     );
@@ -70,6 +51,8 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
         isRtl={false}
       />
     );
+
+    expect(screen.queryByRole('button', { name: /google|جوجل/i })).not.toBeInTheDocument();
 
     const emailInput = screen.getByLabelText(TRANSLATIONS.en.auth_email);
     const passInput = screen.getByLabelText(TRANSLATIONS.en.auth_pass);

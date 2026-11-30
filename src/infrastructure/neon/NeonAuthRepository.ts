@@ -453,42 +453,6 @@ export class NeonAuthRepository implements IUserRepository {
     return { user: userRecord, token };
   }
 
-  async syncOAuth(payload: {
-    idToken?: string;
-    email?: string;
-    name?: string;
-    uid?: string;
-    avatarUrl?: string;
-  }): Promise<NeonAuthResult> {
-    try {
-      const outcome = await this.client.requestJson<Record<string, unknown>>(
-        '/api/auth?action=oauth-sync',
-        {
-          method: 'POST',
-          body: { action: 'oauth-sync', ...payload },
-          allowFallbackOnUnavailable: false,
-        }
-      );
-
-      if (outcome.ok && outcome.data) {
-        const token = String(outcome.data.token || outcome.data.accessToken || '');
-        const rawUser = (outcome.data.user || outcome.data.data || outcome.data) as Record<string, unknown>;
-        const userRecord = toUserAccountRecord(rawUser);
-        if (userRecord.isSuspended) {
-          throw new NeonAuthError('auth/user-disabled', 'This account has been suspended.', 403);
-        }
-        const effectiveToken = token || createLocalFallbackToken(userRecord);
-        this.client.setAuthSession(effectiveToken, toStoredUser(userRecord));
-        return { user: userRecord, token: effectiveToken };
-      }
-      throw new NeonAuthError('auth/internal-error', 'OAuth sync did not return a user session.', 500);
-    } catch (err) {
-      if (err instanceof NeonAuthError) throw err;
-      if (err instanceof NeonApiError) throw mapApiAuthError(err);
-      throw err;
-    }
-  }
-
   async signOut(): Promise<void> {
     const token = this.client.getAuthToken();
     if (token && !token.startsWith('local_fallback_')) {

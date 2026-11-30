@@ -5,13 +5,12 @@
  *
  * Persistence priority:
  *   1. Neon Serverless PostgreSQL (`transactions` table) when DATABASE_URL is configured
- *   2. Legacy Firestore Admin (`getAdminServices()`) fallback
- *   3. In-memory store (`mockTransactionsStore`) in dev/test ONLY (fails closed 503 in prod)
+ *   2. In-memory store (`mockTransactionsStore`) in dev/test ONLY (fails closed 503 in prod)
  */
 
 import crypto from 'crypto';
 import type { TransactionRecord, PaymentMethod } from '../src/types.js';
-import { authenticateRequest, getAdminServices } from './reconstruction.js';
+import { authenticateRequest } from './reconstruction.js';
 import {
   isNeonConfigured,
   getNeonSql,
@@ -44,10 +43,10 @@ async function authenticateTransactionRequest(req: any): Promise<{
 }
 
 /**
- * Retrieves a transaction record from Neon Postgres, Firestore Admin, or dev in-memory store.
+ * Retrieves a transaction record from Neon Postgres, or dev in-memory store.
  * Fails closed in production if durable persistence is unavailable.
  */
-async function getDurableTransaction(txId: string): Promise<{ tx: TransactionRecord | null; adminDbRef: any }> {
+async function getDurableTransaction(txId: string): Promise<{ tx: TransactionRecord | null }> {
   // 1. Primary: Neon Serverless PostgreSQL
   if (isNeonConfigured()) {
     try {
@@ -59,9 +58,9 @@ async function getDurableTransaction(txId: string): Promise<{ tx: TransactionRec
       if (rows[0]?.payload) {
         const data = rows[0].payload as TransactionRecord;
         mockTransactionsStore.set(txId, data);
-        return { tx: data, adminDbRef: null };
+        return { tx: data };
       }
-      return { tx: null, adminDbRef: null };
+      return { tx: null };
     } catch (err: any) {
       if (process.env.NODE_ENV === 'production') {
         const dbErr: any = new Error(
@@ -74,44 +73,13 @@ async function getDurableTransaction(txId: string): Promise<{ tx: TransactionRec
     }
   }
 
-  // 2. Legacy Firestore Admin fallback
-  let adminDbRef: any = null;
-  try {
-    const { adminDb } = await getAdminServices();
-    adminDbRef = adminDb;
-  } catch (err: any) {
-    if (process.env.NODE_ENV === 'production') {
-      const dbErr: any = new Error(`DATABASE_PERSISTENCE_FAILED: Failed to connect to Firestore Admin: ${err.message}`);
-      dbErr.status = 503;
-      throw dbErr;
-    }
-  }
-
-  if (process.env.NODE_ENV === 'production' && !adminDbRef) {
-    const dbErr: any = new Error('DATABASE_PERSISTENCE_FAILED: Database unavailable in production.');
+  if (process.env.NODE_ENV === 'production') {
+    const dbErr: any = new Error('DATABASE_PERSISTENCE_FAILED: Neon Postgres database unavailable in production.');
     dbErr.status = 503;
     throw dbErr;
   }
 
-  if (adminDbRef) {
-    try {
-      const snap = await adminDbRef.collection('transactions').doc(txId).get();
-      if (snap.exists) {
-        const data = snap.data() as TransactionRecord;
-        mockTransactionsStore.set(txId, data);
-        return { tx: data, adminDbRef };
-      }
-      return { tx: null, adminDbRef };
-    } catch (err: any) {
-      if (process.env.NODE_ENV === 'production') {
-        const dbErr: any = new Error(`DATABASE_PERSISTENCE_FAILED: Error reading transaction ${txId}: ${err.message}`);
-        dbErr.status = 503;
-        throw dbErr;
-      }
-    }
-  }
-
-  return { tx: mockTransactionsStore.get(txId) || null, adminDbRef: null };
+  return { tx: mockTransactionsStore.get(txId) || null };
 }
 
 /**
@@ -138,10 +106,10 @@ async function listDurableTransactions(uid: string, isAdmin: boolean): Promise<T
 }
 
 /**
- * Persists a transaction record to Neon Postgres (or Firestore Admin fallback).
+ * Persists a transaction record to Neon Postgres.
  * In production, fails closed without modifying in-memory cache if the write fails.
  */
-async function persistDurableTransaction(tx: TransactionRecord, isCreate: boolean = false): Promise<void> {
+async function persistDurableTransaction(tx: TransactionRecord, _isCreate: boolean = false): Promise<void> {
   // 1. Primary: Neon Serverless PostgreSQL
   if (isNeonConfigured()) {
     try {
@@ -191,40 +159,13 @@ async function persistDurableTransaction(tx: TransactionRecord, isCreate: boolea
     }
   }
 
-  // 2. Legacy Firestore Admin fallback
-  let adminDbRef: any = null;
-  try {
-    const { adminDb } = await getAdminServices();
-    adminDbRef = adminDb;
-  } catch (err: any) {
-    if (process.env.NODE_ENV === 'production') {
-      const dbErr: any = new Error(`DATABASE_PERSISTENCE_FAILED: Failed to connect to Firestore Admin: ${err.message}`);
-      dbErr.status = 503;
-      throw dbErr;
-    }
-  }
-
-  if (process.env.NODE_ENV === 'production' && !adminDbRef) {
-    const dbErr: any = new Error('DATABASE_PERSISTENCE_FAILED: Firestore Admin database unavailable in production.');
+  if (process.env.NODE_ENV === 'production') {
+    const dbErr: any = new Error('DATABASE_PERSISTENCE_FAILED: Neon Postgres database unavailable in production.');
     dbErr.status = 503;
     throw dbErr;
   }
 
-  if (adminDbRef) {
-    try {
-      if (isCreate) {
-        await adminDbRef.collection('transactions').doc(tx.id).set(tx);
-      } else {
-        await adminDbRef.collection('transactions').doc(tx.id).set(tx, { merge: true });
-      }
-    } catch (err: any) {
-      const dbErr: any = new Error(`DATABASE_PERSISTENCE_FAILED: Failed to durably persist transaction ${tx.id} to Firestore: ${err.message}`);
-      dbErr.status = 503;
-      throw dbErr;
-    }
-  }
-
-  // Cache updated only after durable persistence succeeds
+  // Dev / Vitest in-memory store
   mockTransactionsStore.set(tx.id, tx);
 }
 
@@ -445,7 +386,7 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      const { tx, adminDbRef } = await getDurableTransaction(transactionId);
+      const { tx } = await getDurableTransaction(transactionId);
       if (!tx) {
         return res.status(404).json({ error: `TRANSACTION_NOT_FOUND: Transaction ${transactionId} not found.` });
       }
@@ -502,20 +443,7 @@ export default async function handler(req: any, res: any) {
 
       await persistDurableTransaction(updatedTx, false);
 
-      // Record immutable audit trail
-      const auditLog = {
-        transactionId,
-        propertyId: tx.propertyId,
-        event: 'ESCROW_DEPOSIT_CONFIRMED',
-        actorId: auth.isAdmin ? auth.uid : 'payment_gateway_webhook',
-        actorRole: auth.isAdmin ? 'compliance_admin' : 'payment_provider',
-        escrowReference: verifiedEscrowReference,
-        agreedPrice: tx.agreedPrice,
-        depositAmount: tx.depositAmount,
-        currency: tx.currency,
-        timestamp: now,
-      };
-
+      // Record immutable audit trail in Neon
       await writeAuditLog({
         actorId: auth.isAdmin ? auth.uid : 'payment_gateway_webhook',
         actorEmail: auth.email || (auth.isAdmin ? 'admin@hettety.com' : 'webhook@cbe-escrow.local'),
@@ -527,14 +455,6 @@ export default async function handler(req: any, res: any) {
         beforeState: { status: tx.status, depositStatus: tx.depositStatus },
         afterState: { status: updatedTx.status, depositStatus: updatedTx.depositStatus, escrowReference: verifiedEscrowReference },
       });
-
-      if (adminDbRef) {
-        try {
-          await adminDbRef.collection('transaction_audit_logs').add(auditLog);
-        } catch (auditErr) {
-          console.warn('[TransactionsAPI] Non-fatal audit log persistence warning:', auditErr);
-        }
-      }
 
       return res.status(200).json({
         success: true,

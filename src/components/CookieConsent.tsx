@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import { Shield, Check, Settings } from 'lucide-react';
-import { api } from '../mockApi';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 
 interface CookieConsentProps {
@@ -48,7 +47,7 @@ const CookieConsent: React.FC<CookieConsentProps> = ({ t, isRtl, onNavigateToLeg
     await saveConsent(preferences);
   };
 
-  const saveConsent = async (prefs: any) => {
+  const saveConsent = (prefs: any) => {
     // 1. Save to LocalStorage
     localStorage.setItem('hettety_consent', JSON.stringify(prefs));
 
@@ -58,13 +57,6 @@ const CookieConsent: React.FC<CookieConsentProps> = ({ t, isRtl, onNavigateToLeg
     // 3. Dismiss UI immediately for instant responsiveness
     setIsVisible(false);
     document.body.style.overflow = 'auto'; // Restore scrolling
-
-    // 4. Save to Backend Database — background persist
-    try {
-      await api.saveConsent(prefs);
-    } catch (err) {
-      console.error('Failed to persist consent to backend:', err);
-    }
   };
 
   if (!isVisible) return null;

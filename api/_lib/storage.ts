@@ -22,6 +22,8 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 export const DEFAULT_NEON_STORAGE_BUCKET = 'assets';
+export const MAX_VIDEO_UPLOAD_BYTES = 80 * 1024 * 1024;
+export const MAX_DOCUMENT_UPLOAD_BYTES = 15 * 1024 * 1024;
 
 export const ALLOWED_UPLOAD_MIMES = new Set([
   // High-resolution property photography & panoramas

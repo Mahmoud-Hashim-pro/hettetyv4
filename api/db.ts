@@ -783,7 +783,7 @@ export default async function handler(req: any, res: any) {
       }
       if (table === 'users') {
         return res.status(403).json({
-          error: 'FORBIDDEN: Use /api/auth (register or oauth-sync) to create user accounts.',
+          error: 'FORBIDDEN: Use /api/auth (register) to create user accounts.',
         });
       }
 

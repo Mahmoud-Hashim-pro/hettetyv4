@@ -74,7 +74,6 @@ import { SiteFooter } from './features/layout/SiteFooter';
 import {
   HomeFeaturesSection,
   EgyptCorridorsSection,
-  HomeInstallmentEstimatorSection,
   HomeSpotlightBannerSection,
 } from './features/home/HomeExperienceSections';
 import { AdvancedFilterBar, SavedSearchItem } from './features/properties/components/AdvancedFilterBar';
@@ -840,12 +839,6 @@ export default function App() {
                     </div>
                   )}
                 </section>
-
-                <HomeInstallmentEstimatorSection
-                  isRtl={isRtl}
-                  onBrowseListings={() => handleNav('listings')}
-                  onOpenAdvisor={() => handleNav('ai-chat')}
-                />
 
                 <HomeSpotlightBannerSection
                   isRtl={isRtl}

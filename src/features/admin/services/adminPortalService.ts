@@ -227,7 +227,7 @@ export function computeOverviewMetrics(params: {
       nameAr: 'قاعدة بيانات نيون (Neon Postgres)',
       status: neonOnline ? 'healthy' : 'configured',
       latencyMs: neonLatencyMs,
-      provider: neonOnline ? 'Neon Serverless SQL' : 'Firestore / Neon Adapter',
+      provider: neonOnline ? 'Neon Serverless SQL' : 'Neon & Local Adapter',
       details: neonOnline
         ? 'Direct serverless PostgreSQL pool active with zero-downtime migrations.'
         : 'Operating via resilient hybrid data adapter; ready for live Neon DATABASE_URL.',
@@ -1357,7 +1357,7 @@ class AdminPortalService implements IAdminRepository {
       schemaVersion: 'v4.0-hybrid-adapter',
       tables: defaultTables,
       checkedAt: now,
-      details: 'Neon /api/admin endpoint not active locally — using synchronized Firestore & local adapter.',
+      details: 'Neon /api/admin endpoint not active locally — using synchronized Neon & local adapter.',
       detailsAr: 'نقطة /api/admin غير مفعّلة محلياً — يعمل عبر محول البيانات المتزامن حالياً.',
     };
   }

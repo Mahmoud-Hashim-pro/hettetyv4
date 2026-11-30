@@ -280,15 +280,6 @@ export const storage: any = {
   client: neonClient,
 };
 
-export const googleProvider = {
-  providerId: 'google.com',
-  customParameters: { prompt: 'select_account' } as Record<string, string>,
-  setCustomParameters(params: Record<string, string>) {
-    this.customParameters = { ...this.customParameters, ...params };
-    return this;
-  },
-};
-
 export async function signInWithEmailAndPassword(
   _authInstance: unknown,
   email: string,
@@ -343,17 +334,6 @@ export async function createUserWithEmailAndPassword(
     providerId: 'password',
     operationType: 'signIn',
   };
-}
-
-export async function signInWithPopup(
-  _authInstance: unknown,
-  _provider: unknown
-): Promise<NeonUserCredential> {
-  throw new NeonAuthError(
-    'auth/operation-not-allowed',
-    'Popup OAuth sign-in is disabled on Neon Auth. Please sign in with your Email and Password.',
-    501
-  );
 }
 
 export async function signOut(_authInstance?: unknown): Promise<void> {

@@ -47,47 +47,68 @@ export const ALLOWED_UPLOAD_MIMES = new Set([
 ]);
 
 let cachedS3Client: S3Client | null = null;
+let cachedClientSignature = '';
+
+function cleanEnvValue(raw: string | undefined): string {
+  let val = String(raw || '').trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+    (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
 
 export function getNeonStorageBucket(): string {
   return (
-    process.env.NEON_STORAGE_BUCKET ||
-    process.env.S3_BUCKET_NAME ||
-    process.env.AWS_S3_BUCKET ||
+    cleanEnvValue(process.env.NEON_STORAGE_BUCKET) ||
+    cleanEnvValue(process.env.S3_BUCKET_NAME) ||
+    cleanEnvValue(process.env.AWS_S3_BUCKET) ||
     DEFAULT_NEON_STORAGE_BUCKET
-  ).trim();
+  );
 }
 
 export function getNeonStorageEndpoint(): string | undefined {
   const ep =
-    process.env.AWS_ENDPOINT_URL_S3 ||
-    process.env.NEON_STORAGE_ENDPOINT ||
-    process.env.S3_ENDPOINT ||
+    cleanEnvValue(process.env.AWS_ENDPOINT_URL_S3) ||
+    cleanEnvValue(process.env.AWS_ENDPOINT_URL) ||
+    cleanEnvValue(process.env.NEON_STORAGE_ENDPOINT) ||
+    cleanEnvValue(process.env.S3_ENDPOINT) ||
     '';
-  return ep.trim() || undefined;
+  return ep || undefined;
 }
 
 export function isNeonStorageConfigured(): boolean {
   const hasCreds = Boolean(
-    process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
+    cleanEnvValue(process.env.AWS_ACCESS_KEY_ID) &&
+      cleanEnvValue(process.env.AWS_SECRET_ACCESS_KEY)
   );
   const hasEndpoint = Boolean(getNeonStorageEndpoint());
-  return hasCreds && (hasEndpoint || Boolean(process.env.AWS_REGION));
+  return hasCreds && (hasEndpoint || Boolean(cleanEnvValue(process.env.AWS_REGION)));
 }
 
 export function getNeonS3Client(): S3Client {
-  if (cachedS3Client) return cachedS3Client;
   const endpoint = getNeonStorageEndpoint();
-  const region = process.env.AWS_REGION || process.env.NEON_STORAGE_REGION || 'eu-central-1';
+  const region =
+    cleanEnvValue(process.env.AWS_REGION) ||
+    cleanEnvValue(process.env.NEON_STORAGE_REGION) ||
+    'eu-central-1';
+  const accessKeyId = cleanEnvValue(process.env.AWS_ACCESS_KEY_ID);
+  const secretAccessKey = cleanEnvValue(process.env.AWS_SECRET_ACCESS_KEY);
+  const sig = `${endpoint || ''}|${region}|${accessKeyId}`;
+  if (cachedS3Client && cachedClientSignature === sig) return cachedS3Client;
 
+  cachedClientSignature = sig;
   cachedS3Client = new S3Client({
     forcePathStyle: true,
     region,
     ...(endpoint ? { endpoint } : {}),
-    ...(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
+    ...(accessKeyId && secretAccessKey
       ? {
           credentials: {
-            accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-            secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+            accessKeyId,
+            secretAccessKey,
           },
         }
       : {}),

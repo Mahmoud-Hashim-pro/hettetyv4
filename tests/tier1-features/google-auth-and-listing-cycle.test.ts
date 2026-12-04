@@ -8,6 +8,12 @@ import {
   signOAuthState,
   verifyOAuthState,
 } from '../../api/_lib/auth';
+import {
+  createPresignedUploadUrl,
+  getNeonStorageBucket,
+  getNeonStorageEndpoint,
+  isNeonStorageConfigured,
+} from '../../api/_lib/storage';
 import { NeonClient } from '../../src/infrastructure/neon/NeonClient';
 import { storagePathFromUrl } from '../../src/shared/utils/propertyFormatters';
 import {
@@ -176,5 +182,35 @@ describe('Tier 1 — Google OAuth & Property Listing Persistence Cycle', () => {
     );
 
     expect(screen.getByRole('button', { name: TRANSLATIONS.ar.auth_google })).toBeInTheDocument();
+  });
+
+  it('strips accidental surrounding quotes and whitespace from Vercel S3 storage env vars', async () => {
+    const backup = {
+      AWS_REGION: process.env.AWS_REGION,
+      AWS_ENDPOINT_URL_S3: process.env.AWS_ENDPOINT_URL_S3,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      NEON_STORAGE_BUCKET: process.env.NEON_STORAGE_BUCKET,
+    };
+    try {
+      process.env.AWS_REGION = ' "eu-central-1" ';
+      process.env.AWS_ENDPOINT_URL_S3 = '"https://s3.eu-central-1.storage.neon.tech"';
+      process.env.AWS_ACCESS_KEY_ID = '"AKIA_QUOTED_KEY"';
+      process.env.AWS_SECRET_ACCESS_KEY = '"SECRET_QUOTED_KEY"';
+      process.env.NEON_STORAGE_BUCKET = '"assets"';
+
+      expect(isNeonStorageConfigured()).toBe(true);
+      expect(getNeonStorageBucket()).toBe('assets');
+      expect(getNeonStorageEndpoint()).toBe('https://s3.eu-central-1.storage.neon.tech');
+
+      const presigned = await createPresignedUploadUrl('properties/p1/hero.jpg', 'image/jpeg');
+      expect(presigned.bucket).toBe('assets');
+      expect(presigned.uploadUrl).toContain('https://s3.eu-central-1.storage.neon.tech/assets/properties/p1/hero.jpg');
+    } finally {
+      for (const [k, v] of Object.entries(backup)) {
+        if (v !== undefined) process.env[k] = v;
+        else delete process.env[k];
+      }
+    }
   });
 });

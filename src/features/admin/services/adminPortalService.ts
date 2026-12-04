@@ -21,7 +21,7 @@ import {
   UserAccountRecord,
   UserDocument,
 } from '../../../core/domain/entities';
-import { SUPER_ADMIN_EMAILS } from '../../../constants';
+import { SUPER_ADMIN_EMAILS, isSuperAdminEmail } from '../../../core/domain/rbac';
 import {
   db,
   auth,
@@ -48,7 +48,7 @@ const SETTINGS_STORAGE_KEY = 'hettety_admin_system_settings_v4';
 const MAX_LOCAL_AUDIT_ENTRIES = 250;
 
 /** Normalizes Firestore Timestamp or ISO/date value into a Date object. */
-export function toDateSafe(value: unknown): Date | null {
+function toDateSafe(value: unknown): Date | null {
   if (!value) return null;
   if (typeof value === 'object' && value !== null && 'toDate' in value && typeof (value as { toDate: unknown }).toDate === 'function') {
     const dt = (value as { toDate: () => Date }).toDate();
@@ -58,7 +58,7 @@ export function toDateSafe(value: unknown): Date | null {
   return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
-export function toIsoSafe(value: unknown): string | undefined {
+function toIsoSafe(value: unknown): string | undefined {
   const dt = toDateSafe(value);
   return dt ? dt.toISOString() : undefined;
 }
@@ -78,13 +78,13 @@ const ROLE_PRIORITY: Record<AdminRole, number> = {
  * Collapses duplicate auth documents sharing the same email (e.g., Google + Email/Password)
  * into a single canonical user row while preserving all linked accountIds and highest role.
  */
-export function mergeDuplicateUsers(users: UserAccountRecord[]): UserAccountRecord[] {
+function mergeDuplicateUsers(users: UserAccountRecord[]): UserAccountRecord[] {
   const byEmail = new Map<string, UserAccountRecord>();
 
   for (const raw of users) {
     const emailNorm = (raw.email || '').trim().toLowerCase();
     const key = emailNorm || raw.id;
-    const isSuperEmail = emailNorm && SUPER_ADMIN_EMAILS.map((e) => e.toLowerCase()).includes(emailNorm);
+    const isSuperEmail = isSuperAdminEmail(emailNorm);
     const normalizedRole: AdminRole = isSuperEmail
       ? 'super_admin'
       : (raw.role && raw.role in ROLE_PRIORITY ? raw.role : 'user');
@@ -161,6 +161,8 @@ export function computeOverviewMetrics(params: {
   neonLatencyMs?: number;
   aiHealth?: AdvisorHealthStatus | null;
   gpuWorkersOnline?: number;
+  storageHealth?: ServiceHealthItem;
+  remoteServicesHealth?: ServiceHealthItem[];
 }): AdminOverviewMetrics {
   const {
     users,
@@ -175,6 +177,8 @@ export function computeOverviewMetrics(params: {
     neonLatencyMs,
     aiHealth,
     gpuWorkersOnline = 0,
+    storageHealth,
+    remoteServicesHealth,
   } = params;
 
   const mergedUsers = mergeDuplicateUsers(users);
@@ -235,14 +239,14 @@ export function computeOverviewMetrics(params: {
         ? 'اتصال مباشر بقاعدة بيانات Neon Postgres نشط وبزمن استجابة منخفض.'
         : 'يعمل عبر محول البيانات المرن وجاهز للربط المباشر مع Neon Postgres.',
     },
-    {
+    storageHealth || {
       id: 'object_storage',
       name: 'Object Storage & 3D CDN',
       nameAr: 'التخزين السحابي وشبكة CDN للـ 3D',
       status: 'configured',
       provider: storageLabels[settings.storageProvider] || 'Cloudflare R2 CDN',
-      details: `Serving SPZ splats, GLB meshes, & encrypted legal vault (max ${settings.maxUploadImagesPerProperty} photos/listing).`,
-      detailsAr: `تخزين ملفات 3D (SPZ/GLB) وخزنة المستندات القانونية (حد أقصى ${settings.maxUploadImagesPerProperty} صورة/عقار).`,
+      details: `Serving SPZ splats, GLB meshes, & private legal documents (max ${settings.maxUploadImagesPerProperty} photos/listing).`,
+      detailsAr: `تخزين ملفات 3D (SPZ/GLB) وملفات المستندات الخاصة (حد أقصى ${settings.maxUploadImagesPerProperty} صورة/عقار).`,
     },
     {
       id: 'ai_advisor',
@@ -301,6 +305,16 @@ export function computeOverviewMetrics(params: {
     },
   ];
 
+  const mergedServicesHealth =
+    remoteServicesHealth && remoteServicesHealth.length > 0
+      ? servicesHealth.map((localItem) => {
+          const remote = remoteServicesHealth.find((r) => r.id === localItem.id);
+          if (!remote) return localItem;
+          if (localItem.id === 'ai_advisor' && aiHealth) return localItem;
+          return remote;
+        })
+      : servicesHealth;
+
   return {
     totalUsers: mergedUsers.length,
     totalAdmins,
@@ -317,7 +331,7 @@ export function computeOverviewMetrics(params: {
     pendingDocuments,
     openReports,
     activeReconstructionJobs,
-    servicesHealth,
+    servicesHealth: mergedServicesHealth,
   };
 }
 
@@ -406,7 +420,7 @@ class AdminPortalService implements IAdminRepository {
 
   private resolveActor(actorEmail?: string): { actorId: string; actorEmail: string; actorRole: AdminRole } {
     const email = (actorEmail || auth?.currentUser?.email || 'admin@hettety.com').trim();
-    const isSuper = SUPER_ADMIN_EMAILS.map((e) => e.toLowerCase()).includes(email.toLowerCase());
+    const isSuper = isSuperAdminEmail(email) || SUPER_ADMIN_EMAILS.some((e) => e.toLowerCase() === email.toLowerCase());
     return {
       actorId: auth?.currentUser?.uid || 'admin_session',
       actorEmail: email,
@@ -516,6 +530,7 @@ class AdminPortalService implements IAdminRepository {
     let remoteAuditLogs: AuditLogEntry[] = [];
     let remoteSettings: Partial<SystemSettings> | null = null;
     const neonOnline = Boolean(neonRes.ok && neonRes.data);
+    const remoteServicesHealth = neonRes.data?.metrics?.servicesHealth;
 
     if (neonOnline && neonRes.data) {
       users = (neonRes.data.users || []) as UserAccountRecord[];
@@ -604,6 +619,8 @@ class AdminPortalService implements IAdminRepository {
       settings,
       neonOnline,
       neonLatencyMs: neonOnline ? neonRes.latencyMs : undefined,
+      storageHealth: remoteServicesHealth?.find((s) => s.id === 'object_storage'),
+      remoteServicesHealth,
     });
 
     return {
@@ -699,7 +716,7 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'set-property-state', propertyId, listingState: state }),
+      body: JSON.stringify({ action: 'set-listing-state', propertyId, state, listingState: state }),
     });
 
     if (!apiRes.ok) {
@@ -727,7 +744,7 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'set-property-availability', propertyId, availability }),
+      body: JSON.stringify({ action: 'set-availability', propertyId, availability }),
     });
 
     if (!apiRes.ok) {
@@ -813,7 +830,12 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'review-document', documentId: targetDoc.id, patch }),
+      body: JSON.stringify({
+        action: 'review-document',
+        documentId: targetDoc.id,
+        reviewStatus: nextStatus,
+        note: note.trim(),
+      }),
     });
 
     if (!apiRes.ok) {
@@ -978,7 +1000,7 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'update-user-kyc', userId: user.id, accountIds: ids, kycStatus }),
+      body: JSON.stringify({ action: 'update-kyc', userId: user.id, accountIds: ids, kycStatus }),
     });
 
     if (!apiRes.ok) {
@@ -1006,7 +1028,13 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'set-user-suspended', userId: user.id, accountIds: ids, isSuspended }),
+      body: JSON.stringify({
+        action: 'suspend-user',
+        userId: user.id,
+        accountIds: ids,
+        suspended: isSuspended,
+        isSuspended,
+      }),
     });
 
     if (!apiRes.ok) {
@@ -1030,7 +1058,7 @@ class AdminPortalService implements IAdminRepository {
     const apiRes = await this.tryJsonFetch('/api/admin', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'delete-user', userId: user.id, accountIds: ids }),
+      body: JSON.stringify({ action: 'delete-user', userId: user.id, userIds: ids, accountIds: ids }),
     });
 
     if (!apiRes.ok) {
@@ -1147,7 +1175,7 @@ class AdminPortalService implements IAdminRepository {
       return {
         healthy: Boolean(res.data.healthy ?? true),
         provider: res.data.provider || 'gemini',
-        model: res.data.model || 'gemini-2.5-flash',
+        model: res.data.model || 'gemini-3-flash-preview',
         fallbackModel: res.data.fallbackModel,
         rateLimiterBackend: res.data.rateLimiterBackend || 'neon_postgres',
         hasApiKey: Boolean(res.data.hasApiKey ?? true),
@@ -1291,7 +1319,7 @@ class AdminPortalService implements IAdminRepository {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        action: action === 'retry' ? 'retry-job' : 'cancel-job',
+        action,
         jobId,
       }),
     });
@@ -1378,6 +1406,7 @@ class AdminPortalService implements IAdminRepository {
       headers,
       body: JSON.stringify({
         action: 'reset-properties-keep-users',
+        confirm: true,
         confirmation: 'RESET',
         actorEmail: actor.actorEmail,
       }),

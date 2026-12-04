@@ -17,11 +17,6 @@ export type TransactionStatus =
 
 export type PaymentMethod = 'bank_transfer' | 'instapay' | 'credit_card' | 'fawry' | 'cheque';
 
-export type EscrowAccountType =
-  | 'hettety_secure_escrow'
-  | 'bank_trust_account'
-  | 'developer_official_escrow';
-
 export interface PaymentMilestone {
   milestone: string;
   milestoneAr: string;

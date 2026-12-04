@@ -9,7 +9,13 @@ import {
   PROPERTY_TYPES,
   FINISHING_OPTIONS,
   AMENITIES,
-} from '../../components/add-listing-page';
+} from '../../core/domain/catalogs';
+
+/** Converts Arabic-Indic (٠-٩) and Persian (۰-۹) numerals to Latin 0-9. */
+export const normalizeNumerals = (value: string): string =>
+  value
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 
 /** Exports an array of objects to a downloaded CSV file. */
 export const downloadCsv = (filename: string, rows: Record<string, any>[]) => {
@@ -99,13 +105,14 @@ export const pricePerSqm = (p: Property): number | null => {
   return Math.round(p.price / p.area);
 };
 
-export const optionLabel = (
+const optionLabel = (
   options: { value: string; ar: string; en: string }[],
   value: string | undefined,
   isRtl: boolean
 ) => {
   if (!value) return '';
-  const hit = options.find((o) => o.value === value);
+  const trimmed = value.trim().toLowerCase();
+  const hit = options.find((o) => o.value === value || (o.value && o.value.toLowerCase() === trimmed));
   return hit ? (isRtl ? hit.ar : hit.en) : value;
 };
 
@@ -118,10 +125,8 @@ export const finishingLabel = (v: string | undefined, isRtl: boolean) =>
 export const amenityLabel = (v: string, isRtl: boolean) =>
   optionLabel(AMENITIES, v, isRtl);
 
-export const paymentLabel = (value: string, isRtl: boolean) => {
-  const opt = PAYMENT_OPTIONS.find((o) => o.value === value);
-  return opt ? (isRtl ? opt.ar : opt.en) : value;
-};
+export const paymentLabel = (value: string, isRtl: boolean) =>
+  optionLabel(PAYMENT_OPTIONS, value, isRtl);
 
 export const availabilityInfo = (
   availability: Property['availability'],

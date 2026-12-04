@@ -39,7 +39,11 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../../firebase';
-import { SUPER_ADMIN_EMAILS } from '../../constants';
+import {
+  isSuperAdminEmail,
+  isPrivilegedRole,
+  resolveEffectiveRole,
+} from '../../core/domain/rbac';
 import { Property } from '../../types';
 import {
   priceLabel,
@@ -130,7 +134,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   );
 
   const isPrivilegedAdmin =
-    isAdmin || SUPER_ADMIN_EMAILS.includes((userEmail || '').toLowerCase());
+    isAdmin || isSuperAdminEmail(userEmail) || isPrivilegedRole(profile?.role, userEmail);
 
   /** Hide or re-publish a listing. Reversible, and nothing referencing it breaks. */
   const setListingState = async (id: string, next: 'Live' | 'Removed') => {
@@ -270,22 +274,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     if (!auth.currentUser) return;
     setSaving(true);
     try {
-      const syncedProfile = {
-        ...editForm,
+      const authEmail = auth.currentUser.email || profile?.email || '';
+      const profileUpdate = {
         uid: auth.currentUser.uid,
-        email: auth.currentUser.email || editForm.email || '',
-        role:
-          profile?.role ||
-          (SUPER_ADMIN_EMAILS.includes(
-            (auth.currentUser.email || '').toLowerCase()
-          )
-            ? 'admin'
-            : 'user'),
+        name: String(editForm.name ?? ''),
+        email: authEmail,
+        phone: String(editForm.phone ?? ''),
+        preferences: String(editForm.preferences ?? ''),
       };
-      await setDoc(doc(db, 'users', auth.currentUser.uid), syncedProfile, {
+      await setDoc(doc(db, 'users', auth.currentUser.uid), profileUpdate, {
         merge: true,
       });
-      setProfile(syncedProfile);
+      setProfile((prev: any) => ({
+        ...prev,
+        ...profileUpdate,
+        role: resolveEffectiveRole(authEmail, prev?.role),
+      }));
       setIsEditing(false);
     } catch (err) {
       handleFirestoreError(
@@ -332,9 +336,9 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         <div className="w-16 h-16 mx-auto mb-5 rounded-3xl bg-brand-50 dark:bg-brand-950/60 border border-brand-100 dark:border-brand-900 flex items-center justify-center text-brand-600 dark:text-brand-300">
           <UserCheck size={30} aria-hidden="true" />
         </div>
-        <h2 className="text-2xl font-heading font-black text-slate-900 dark:text-white mb-3">
+        <h1 className="text-2xl font-heading font-black text-slate-900 dark:text-white mb-3">
           {isRtl ? 'يرجى تسجيل الدخول' : 'Please Sign In'}
-        </h2>
+        </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mb-8 leading-relaxed">
           {isRtl
             ? 'يجب تسجيل الدخول لعرض الملف الشخصي وإدارة إعلاناتك ومفضلاتك.'
@@ -531,10 +535,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             {isEditing ? (
               <div className="space-y-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  <label
+                    htmlFor="profile-name"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
                     {isRtl ? 'الاسم' : 'Name'}
                   </label>
                   <input
+                    id="profile-name"
                     type="text"
                     value={editForm.name || ''}
                     onChange={(e) =>
@@ -544,23 +552,30 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                    {isRtl ? 'البريد الإلكتروني' : 'Email'}
+                  <label
+                    htmlFor="profile-email"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    {isRtl ? 'البريد الإلكتروني (للقراءة فقط)' : 'Email (read-only)'}
                   </label>
                   <input
+                    id="profile-email"
                     type="email"
-                    value={editForm.email || ''}
-                    onChange={(e) =>
-                      setEditForm({ ...editForm, email: e.target.value })
-                    }
-                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none text-sm text-slate-900 dark:text-white"
+                    readOnly
+                    aria-readonly="true"
+                    value={auth.currentUser?.email || profile.email || ''}
+                    className="w-full px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-sm text-slate-600 dark:text-slate-400 cursor-not-allowed"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  <label
+                    htmlFor="profile-phone"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
                     {isRtl ? 'رقم الهاتف' : 'Phone'}
                   </label>
                   <input
+                    id="profile-phone"
                     type="tel"
                     value={editForm.phone || ''}
                     onChange={(e) =>
@@ -587,23 +602,30 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {/* Preferences Card — Full Dark & Light Mode Parity */}
           <div className="bg-brand-50 dark:bg-brand-950/40 border border-brand-100 dark:border-brand-900/60 text-brand-900 dark:text-brand-200 p-6 rounded-3xl text-start">
-            <h3 className="font-heading font-extrabold text-brand-900 dark:text-brand-200 flex items-center gap-2 mb-3 text-base">
+            <h2 className="font-heading font-extrabold text-brand-900 dark:text-brand-200 flex items-center gap-2 mb-3 text-base">
               <Target size={18} className="text-accent-500" aria-hidden="true" />
               <span>{isRtl ? 'تفضيلاتك' : 'Your Preferences'}</span>
-            </h3>
+            </h2>
             {isEditing ? (
-              <textarea
-                value={editForm.preferences || ''}
-                onChange={(e) =>
-                  setEditForm({ ...editForm, preferences: e.target.value })
-                }
-                placeholder={
-                  isRtl
-                    ? 'مثال: شقة 3 غرف في التجمع الخامس أو الشيخ زايد...'
-                    : 'e.g. 3-bedroom apartment in New Cairo or Sheikh Zayed...'
-                }
-                className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-brand-200 dark:border-brand-800 rounded-xl focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none min-h-[110px] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
-              />
+              <>
+                <label htmlFor="profile-preferences" className="sr-only">
+                  {isRtl ? 'تفضيلاتك العقارية' : 'Your Preferences'}
+                </label>
+                <textarea
+                  id="profile-preferences"
+                  aria-label={isRtl ? 'تفضيلاتك العقارية' : 'Your Preferences'}
+                  value={editForm.preferences || ''}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, preferences: e.target.value })
+                  }
+                  placeholder={
+                    isRtl
+                      ? 'مثال: شقة 3 غرف في التجمع الخامس أو الشيخ زايد...'
+                      : 'e.g. 3-bedroom apartment in New Cairo or Sheikh Zayed...'
+                  }
+                  className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-brand-200 dark:border-brand-800 rounded-xl focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none min-h-[110px] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
+                />
+              </>
             ) : (
               <p className="text-sm text-brand-700 dark:text-brand-200/85 leading-relaxed">
                 {profile.preferences ||
@@ -625,7 +647,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               className={`pb-4 px-2 font-bold text-sm uppercase tracking-wider transition-all relative whitespace-nowrap cursor-pointer ${
                 activeSubTab === 'purchases'
                   ? 'text-brand-600 dark:text-accent-400'
-                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               {t.prof_purchases}
@@ -643,11 +665,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               className={`pb-4 px-2 font-bold text-sm uppercase tracking-wider transition-all relative whitespace-nowrap cursor-pointer ${
                 activeSubTab === 'favorites'
                   ? 'text-brand-600 dark:text-accent-400'
-                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               {t.prof_favorites}
-              <span className="ms-1.5 text-xs font-semibold text-slate-400 tabular-nums">
+              <span className="ms-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
                 ({favoriteProperties.length})
               </span>
               {activeSubTab === 'favorites' && (
@@ -664,11 +686,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               className={`pb-4 px-2 font-bold text-sm uppercase tracking-wider transition-all relative whitespace-nowrap cursor-pointer ${
                 activeSubTab === 'listings'
                   ? 'text-brand-600 dark:text-accent-400'
-                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               {t.prof_listings}
-              <span className="ms-1.5 text-xs font-semibold text-slate-400 tabular-nums">
+              <span className="ms-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
                 ({myListings.length})
               </span>
               {activeSubTab === 'listings' && (
@@ -690,7 +712,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <CheckCircle size={18} aria-hidden="true" />
                   </div>
                   <span>{t.prof_completed}</span>
-                  <span className="text-sm font-normal text-slate-400 tabular-nums">
+                  <span className="text-sm font-normal text-slate-500 dark:text-slate-400 tabular-nums">
                     ({completedPurchases.length})
                   </span>
                 </h2>
@@ -711,10 +733,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         />
                         <div className="flex-1 min-w-0 text-start w-full">
                           <div className="flex justify-between items-start gap-3 mb-2">
-                            <h4 className="font-bold text-slate-900 dark:text-white text-base sm:text-lg truncate">
+                            <h3 className="font-bold text-slate-900 dark:text-white text-base sm:text-lg truncate">
                               {p.property?.title ||
                                 (isRtl ? 'وحدة عقارية' : 'Property unit')}
-                            </h4>
+                            </h3>
                             <span className="px-3 py-1 bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 text-[10px] font-black rounded-lg uppercase tracking-wider shrink-0">
                               {p.status}
                             </span>
@@ -731,7 +753,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                                 ? priceLabel(p.property, isRtl)
                                 : '—'}
                             </span>
-                            <span className="text-slate-400 text-xs flex items-center gap-1 tabular-nums">
+                            <span className="text-slate-500 dark:text-slate-400 text-xs flex items-center gap-1 tabular-nums">
                               <Clock size={12} aria-hidden="true" />
                               <span>{p.purchaseDate}</span>
                             </span>
@@ -763,7 +785,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <RefreshCw size={18} aria-hidden="true" />
                   </div>
                   <span>{t.prof_in_progress}</span>
-                  <span className="text-sm font-normal text-slate-400 tabular-nums">
+                  <span className="text-sm font-normal text-slate-500 dark:text-slate-400 tabular-nums">
                     ({inProgressPurchases.length})
                   </span>
                 </h2>
@@ -788,10 +810,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         />
                         <div className="flex-1 min-w-0 text-start w-full">
                           <div className="flex justify-between items-start gap-3 mb-2">
-                            <h4 className="font-bold text-slate-900 dark:text-white text-base sm:text-lg truncate">
+                            <h3 className="font-bold text-slate-900 dark:text-white text-base sm:text-lg truncate">
                               {p.property?.title ||
                                 (isRtl ? 'وحدة عقارية' : 'Property unit')}
-                            </h4>
+                            </h3>
                             <span className="px-3 py-1 bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 text-[10px] font-black rounded-lg uppercase tracking-wider shrink-0">
                               {p.status}
                             </span>
@@ -808,7 +830,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                                 ? priceLabel(p.property, isRtl)
                                 : '—'}
                             </span>
-                            <span className="text-slate-400 text-xs tabular-nums">
+                            <span className="text-slate-500 dark:text-slate-400 text-xs tabular-nums">
                               {p.purchaseDate}
                             </span>
                           </div>
@@ -842,7 +864,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <Heart size={18} fill="currentColor" aria-hidden="true" />
                 </div>
                 <span>{t.prof_fav_title}</span>
-                <span className="text-sm font-normal text-slate-400 tabular-nums">
+                <span className="text-sm font-normal text-slate-500 dark:text-slate-400 tabular-nums">
                   ({favoriteProperties.length})
                 </span>
               </h2>
@@ -883,7 +905,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <Building2 size={18} aria-hidden="true" />
                   </div>
                   <span>{t.prof_listings}</span>
-                  <span className="text-sm font-normal text-slate-400 tabular-nums">
+                  <span className="text-sm font-normal text-slate-500 dark:text-slate-400 tabular-nums">
                     ({myListings.length})
                   </span>
                 </h2>

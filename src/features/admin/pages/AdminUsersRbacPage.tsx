@@ -22,7 +22,7 @@ import {
   RBAC_PERMISSIONS_MATRIX,
   UserAccountRecord,
 } from '../types';
-import { SUPER_ADMIN_EMAILS } from '../../../constants';
+import { SUPER_ADMIN_EMAILS } from '../../../core/domain/rbac';
 
 export interface AdminUsersRbacPageProps {
   isRtl: boolean;

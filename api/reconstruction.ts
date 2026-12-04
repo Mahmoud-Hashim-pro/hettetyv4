@@ -8,6 +8,38 @@
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
+import {
+  isNeonConfigured,
+  getNeonSql,
+  ensureNeonSchema,
+} from './_lib/neon.js';
+import {
+  mockPropertiesStore,
+  getAdminServices,
+  setAdminServicesForTesting,
+  resetAdminServicesForTesting,
+  authenticateRequest,
+  validatePropertyOwnership,
+  getWorkerSharedSecret,
+  timingSafeTokenEquals,
+} from './_lib/reconstructionAuth.js';
+import {
+  MAX_UPLOAD_FILES_PER_SESSION,
+  validateUploadManifestFiles,
+  generateV4SignedUploadUrl,
+} from './_lib/uploadPolicy.js';
+import { createConnectedRedisClient } from './_lib/redisClient.js';
+import { parseJsonBodyStrict } from './_lib/validation.js';
+
+export {
+  mockPropertiesStore,
+  getAdminServices,
+  setAdminServicesForTesting,
+  resetAdminServicesForTesting,
+  authenticateRequest,
+  validatePropertyOwnership,
+  generateV4SignedUploadUrl,
+};
 
 export interface ReconstructionJobPayload {
   id: string;
@@ -77,7 +109,6 @@ export const controlPlaneIdempotencyKeys = new Map<string, string>();
 export const controlPlaneIdempotencyPayloads = new Map<string, string>();
 export const inFlightIdempotencyLocks = new Map<string, Promise<any>>();
 export const enqueuedWorkerJobs = new Set<string>();
-export const mockPropertiesStore = new Map<string, { authorUid: string; [key: string]: any }>();
 export const mockAttemptsStore = new Map<string, any[]>();
 
 /**
@@ -280,111 +311,226 @@ export const STAGE_TIMEOUTS_MS: Record<string, number> = {
   PUBLISHING: 10 * 60 * 1000,
 };
 
-let adminDbInstance: any = null;
-let adminAuthInstance: any = null;
+const CANDIDATE_STORAGE_ROOTS = [
+  path.resolve(process.cwd(), 'storage', 'spatial_assets'),
+  path.resolve(process.cwd(), 'hettety-3d-worker', 'storage', 'spatial_assets'),
+  path.resolve(process.cwd(), 'storage'),
+];
 
-/**
- * Authoritative Server-Side Firebase Admin Services
- */
-export async function getAdminServices(): Promise<{ adminDb: any; adminAuth: any }> {
-  if (adminDbInstance || adminAuthInstance) {
-    return { adminDb: adminDbInstance, adminAuth: adminAuthInstance };
+function buildAttemptRecord(job: ReconstructionJobPayload, now: string): Record<string, any> {
+  return {
+    attemptId: job.attemptId,
+    jobId: job.id,
+    workerId: job.workerId || null,
+    status: job.status,
+    stage: job.stage || job.status,
+    progress: job.progress ?? 0,
+    updatedAt: now,
+    ...(job.completedAt ? { completedAt: job.completedAt } : {}),
+    ...(job.errorCode ? { errorCode: job.errorCode, errorMessage: job.errorMessage } : {}),
+  };
+}
+
+function buildThreeDAssetPayload(job: ReconstructionJobPayload, now: string): Record<string, any> {
+  return {
+    id: job.propertyId,
+    propertyId: job.propertyId,
+    jobId: job.id,
+    attemptId: job.attemptId,
+    status: 'PUBLISHED',
+    representation: job.representation,
+    bounds: job.bounds || null,
+    qualityReport: job.qualityReport || null,
+    publishedAt: now,
+    createdAt: job.createdAt,
+    updatedAt: now,
+    currentVersionId: `${job.id}_${job.attemptId}`,
+    ...(job.manifestUrl ? { manifestUrl: job.manifestUrl } : {}),
+    ...(job.manifestSha256 ? { manifestSha256: job.manifestSha256 } : {}),
+  };
+}
+
+function buildPromotedPropertyPointers(job: ReconstructionJobPayload, nextVersion: number, now: string): Record<string, any> {
+  return {
+    activeReconstructionId: `${job.id}_${job.attemptId || 'attempt_1'}`,
+    activeAttemptId: job.attemptId,
+    activeJobId: job.id,
+    activeManifestPath: job.manifestUrl || null,
+    activeVersion: nextVersion,
+    publishedArtifact: {
+      jobId: job.id,
+      attemptId: job.attemptId,
+      spzPath: job.representation?.gaussianSplat?.url || null,
+      glbPath: job.representation?.mesh?.url || null,
+      manifestUrl: job.manifestUrl || null,
+      manifestSha256: job.manifestSha256 || null,
+      publishedAt: now,
+      version: nextVersion,
+    },
+    threeDTour: {
+      status: 'ready',
+      activeAttemptId: job.attemptId,
+      activeJobId: job.id,
+      activeVersion: nextVersion,
+      assetUrl: job.representation?.gaussianSplat?.url || job.representation?.mesh?.url,
+      representation: job.representation,
+      source: 'photogrammetry',
+      updatedAt: now,
+    },
+  };
+}
+
+function assertNoNewerPublishedArtifact(
+  publishedArtifact: Record<string, any> | undefined | null,
+  job: Pick<ReconstructionJobPayload, 'id' | 'propertyId' | 'createdAt'>
+): void {
+  if (!publishedArtifact?.publishedAt) return;
+  const curPubTime = new Date(publishedArtifact.publishedAt).getTime();
+  const thisJobCreatedTime = new Date(job.createdAt || 0).getTime();
+  if (publishedArtifact.jobId !== job.id && curPubTime > thisJobCreatedTime) {
+    const err: any = new Error(
+      `STALE_ATTEMPT_IGNORED: A newer reconstruction (${publishedArtifact.jobId}) is already active for property ${job.propertyId}. Late-finishing job ${job.id} cannot overwrite active reconstruction.`
+    );
+    err.status = 409;
+    err.code = 'STALE_ATTEMPT_IGNORED';
+    throw err;
   }
+}
 
-  if (process.env.NODE_ENV === 'test' && !process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-    return { adminDb: null, adminAuth: null };
-  }
-
-  if (process.env.NODE_ENV === 'production') {
-    if (!process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-      throw new Error('CONFIGURATION_ERROR: FIREBASE_SERVICE_ACCOUNT_KEY is mandatory in production.');
-    }
-    if (!process.env.FIREBASE_PROJECT_ID && !process.env.GOOGLE_CLOUD_PROJECT) {
-      throw new Error('CONFIGURATION_ERROR: FIREBASE_PROJECT_ID or GOOGLE_CLOUD_PROJECT is mandatory in production.');
-    }
-    if (!process.env.FIRESTORE_DATABASE_ID) {
-      throw new Error('CONFIGURATION_ERROR: FIRESTORE_DATABASE_ID is mandatory in production.');
-    }
-  }
-
-  try {
-    // Upfront credential & project validation (fail-fast without hanging or network timeouts)
-    let serviceAccountData: any = null;
-    if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-      try {
-        serviceAccountData = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
-      } catch (parseErr: any) {
-        throw new Error(`FIREBASE_ADMIN_CONFIG_INVALID: Failed to parse FIREBASE_SERVICE_ACCOUNT_KEY JSON: ${parseErr.message}`);
-      }
-    }
-
-    const adminPkg = 'firebase-admin';
-    const adminModule = await import(/* @vite-ignore */ adminPkg);
-    const admin = (adminModule as any).default || adminModule;
-    const appPkg = 'firebase-admin/app';
-    const { getApps, initializeApp, cert } = await import(/* @vite-ignore */ appPkg);
-    const firestorePkg = 'firebase-admin/firestore';
-    const { getFirestore } = await import(/* @vite-ignore */ firestorePkg);
-    const authPkg = 'firebase-admin/auth';
-    const { getAuth } = await import(/* @vite-ignore */ authPkg);
-
-    const projectId = (serviceAccountData && serviceAccountData.project_id) ||
-      process.env.FIREBASE_PROJECT_ID ||
-      process.env.GOOGLE_CLOUD_PROJECT;
-
-    if (!projectId && process.env.NODE_ENV === 'production') {
-      throw new Error('CONFIGURATION_ERROR: Missing projectId for Firebase Admin initialization.');
-    }
-
-    if (getApps().length === 0) {
-      if (serviceAccountData) {
-        initializeApp({ credential: cert(serviceAccountData), ...(projectId ? { projectId } : {}) });
-      } else {
-        initializeApp(projectId ? { projectId } : undefined);
-      }
-    }
-
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    let fallbackDbId = 'ai-studio-7dc9cb2d-ccba-48fa-8d31-f2b7a4759743';
-    if (fs.existsSync(configPath)) {
-      try {
-        const parsedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        if (parsedConfig.firestoreDatabaseId) fallbackDbId = parsedConfig.firestoreDatabaseId;
-      } catch {}
-    }
-    const dbId = process.env.FIRESTORE_DATABASE_ID || fallbackDbId;
-    adminDbInstance = dbId && dbId !== '(default)' ? getFirestore(dbId) : getFirestore();
-    adminAuthInstance = getAuth();
-    return { adminDb: adminDbInstance, adminAuth: adminAuthInstance };
-  } catch (err: any) {
-    if (process.env.NODE_ENV === 'test' && !err.message?.includes('FIREBASE_ADMIN_CONFIG_INVALID') && !err.message?.includes('CONFIGURATION_ERROR')) {
-      return { adminDb: null, adminAuth: null };
-    }
-    if (err.message?.includes('CONFIGURATION_ERROR') || err.message?.includes('FIREBASE_ADMIN_CONFIG_INVALID')) {
+function assertAttemptAndWorkerMatch(
+  job: Pick<ReconstructionJobPayload, 'id' | 'attemptId' | 'workerId'>,
+  attemptId: string | undefined,
+  workerId: string | undefined,
+  requireIdentifiers = false
+): void {
+  if (job.attemptId) {
+    if (!attemptId && requireIdentifiers) {
+      const err: any = new Error(
+        `STALE_ATTEMPT_IGNORED: Worker callback must specify current active attemptId ${job.attemptId}.`
+      );
+      err.status = 409;
+      err.code = 'STALE_ATTEMPT_IGNORED';
       throw err;
     }
-    throw new Error(`FIREBASE_ADMIN_INIT_FAILED: Could not initialize Firebase Admin SDK: ${err.message}`);
+    if (attemptId && attemptId !== job.attemptId) {
+      const err: any = new Error(
+        `STALE_ATTEMPT_IGNORED: Callback attempt ${attemptId} is stale. Current active attempt is ${job.attemptId}.`
+      );
+      err.status = 409;
+      err.code = 'STALE_ATTEMPT_IGNORED';
+      throw err;
+    }
+  }
+  if (job.workerId) {
+    if (!workerId && requireIdentifiers) {
+      const err: any = new Error(
+        `WORKER_MISMATCH_IGNORED: Worker callback must specify bound workerId ${job.workerId}.`
+      );
+      err.status = 409;
+      err.code = 'WORKER_MISMATCH_IGNORED';
+      throw err;
+    }
+    if (workerId && job.workerId !== workerId) {
+      const err: any = new Error(
+        `WORKER_MISMATCH_IGNORED: Job ${job.id} is currently assigned to worker ${job.workerId}. Callback from worker ${workerId} was rejected.`
+      );
+      err.status = 409;
+      err.code = 'WORKER_MISMATCH_IGNORED';
+      throw err;
+    }
   }
 }
 
-export function setAdminServicesForTesting(db: any, auth: any) {
-  adminDbInstance = db;
-  adminAuthInstance = auth;
+async function persistJobToNeon(job: ReconstructionJobPayload): Promise<void> {
+  if (!isNeonConfigured()) return;
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const nowIso = job.updatedAt || new Date().toISOString();
+  await sql`
+    INSERT INTO reconstruction_jobs (
+      id, property_id, owner_id, job_type, status, attempt_id, retry_count,
+      progress, stage, worker_id, payload, created_at, updated_at
+    )
+    VALUES (
+      ${job.id},
+      ${job.propertyId},
+      ${job.ownerId || null},
+      ${job.type || 'photos'},
+      ${job.status},
+      ${job.attemptId || 'attempt_1'},
+      ${Number(job.retryCount || 0)},
+      ${Number(job.progress ?? (job.status === 'QUEUED' ? 10 : job.status === 'READY' ? 100 : 0))},
+      ${job.stage || job.status},
+      ${job.workerId || null},
+      ${JSON.stringify(job)}::jsonb,
+      ${job.createdAt || nowIso}::timestamptz,
+      ${nowIso}::timestamptz
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      status = EXCLUDED.status,
+      attempt_id = EXCLUDED.attempt_id,
+      retry_count = EXCLUDED.retry_count,
+      progress = EXCLUDED.progress,
+      stage = EXCLUDED.stage,
+      worker_id = EXCLUDED.worker_id,
+      payload = EXCLUDED.payload,
+      updated_at = EXCLUDED.updated_at
+  `;
 }
 
-export function resetAdminServicesForTesting() {
-  adminDbInstance = null;
-  adminAuthInstance = null;
+async function getJobFromNeon(jobId: string): Promise<ReconstructionJobPayload | null> {
+  if (!isNeonConfigured()) return null;
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const rows = (await sql`
+    SELECT payload FROM reconstruction_jobs WHERE id = ${jobId} LIMIT 1
+  `) as Record<string, any>[];
+  return (rows[0]?.payload as ReconstructionJobPayload) || null;
+}
+
+async function promotePropertyInNeon(job: ReconstructionJobPayload, now: string): Promise<Record<string, any>> {
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const propRows = (await sql`
+    SELECT raw_payload, three_d_tour FROM properties WHERE id = ${job.propertyId} LIMIT 1
+  `) as Record<string, any>[];
+  const propRaw = (propRows[0]?.raw_payload && typeof propRows[0].raw_payload === 'object' ? propRows[0].raw_payload : {}) as Record<string, any>;
+  assertNoNewerPublishedArtifact(propRaw.publishedArtifact, job);
+  const nextVersion = Number(propRaw.activeVersion || 0) + 1;
+  const promoted = buildPromotedPropertyPointers(job, nextVersion, now);
+  if (propRows[0]) {
+    await sql`
+      UPDATE properties
+      SET three_d_tour = ${JSON.stringify(promoted.threeDTour)}::jsonb,
+          raw_payload = COALESCE(raw_payload, '{}'::jsonb) || ${JSON.stringify(promoted)}::jsonb,
+          updated_at = NOW()
+      WHERE id = ${job.propertyId}
+    `;
+  }
+  return promoted;
+}
+
+async function failJobEnqueue(jobId: string, errorMessage: string): Promise<void> {
+  await runJobTransaction(jobId, (current) => {
+    current.status = 'FAILED';
+    current.stage = 'QUEUE_FAILED';
+    current.errorCode = 'REDIS_ENQUEUE_FAILED';
+    current.errorMessage = errorMessage;
+    return { updatedJob: current };
+  });
 }
 
 /**
  * Persists job record into Firestore Admin 'reconstruction_jobs', 'attempts' subcollection,
  * and atomically commits 'three_d_assets' and 'versions' via a single atomic batched write.
- * Fails closed on any persistence error without updating in-memory cache.
+ * Falls back to Neon Postgres when Firebase Admin is unconfigured.
  */
 export async function persistJobToFirestore(job: ReconstructionJobPayload): Promise<void> {
   const { adminDb } = await getAdminServices();
   if (!adminDb) {
+    if (isNeonConfigured()) {
+      await persistJobToNeon(job);
+    }
     controlPlaneJobs.set(job.id, job);
     return;
   }
@@ -429,38 +575,12 @@ export async function persistJobToFirestore(job: ReconstructionJobPayload): Prom
     // Persist attempt subdocument for full audit trail & attempt isolation
     if (job.attemptId) {
       const attemptDocRef = jobDocRef.collection('attempts').doc(job.attemptId);
-      const attemptPayload: any = {
-        attemptId: job.attemptId,
-        jobId: job.id,
-        workerId: job.workerId || null,
-        status: job.status,
-        stage: job.stage || job.status,
-        progress: job.progress ?? 0,
-        updatedAt: now,
-        ...(job.completedAt ? { completedAt: job.completedAt } : {}),
-        ...(job.errorCode ? { errorCode: job.errorCode, errorMessage: job.errorMessage } : {}),
-      };
-      batch.set(attemptDocRef, attemptPayload, { merge: true });
+      batch.set(attemptDocRef, buildAttemptRecord(job, now), { merge: true });
     }
 
     // If READY, atomically register spatial asset in three_d_assets and versions in the SAME batch
     if (job.status === 'READY' && job.representation) {
-      const assetPayload: any = {
-        id: job.propertyId,
-        propertyId: job.propertyId,
-        jobId: job.id,
-        attemptId: job.attemptId,
-        status: 'PUBLISHED',
-        representation: job.representation,
-        bounds: job.bounds || null,
-        qualityReport: job.qualityReport || null,
-        publishedAt: now,
-        createdAt: job.createdAt,
-        updatedAt: now,
-        currentVersionId: `${job.id}_${job.attemptId}`,
-        ...(job.manifestUrl ? { manifestUrl: job.manifestUrl } : {}),
-        ...(job.manifestSha256 ? { manifestSha256: job.manifestSha256 } : {}),
-      };
+      const assetPayload = buildThreeDAssetPayload(job, now);
 
       // 1. Property-level active spatial asset
       const propAssetDocRef = adminDb.collection('three_d_assets').doc(job.propertyId);
@@ -492,7 +612,7 @@ export async function persistJobToFirestore(job: ReconstructionJobPayload): Prom
 }
 
 /**
- * Executes an authoritative state mutation within a Firestore transaction.
+ * Executes an authoritative state mutation within a Firestore transaction (or Neon/memory fallback).
  * Enforces stateVersion optimistic locking, prevents stale-writes, and guarantees atomic transitions.
  */
 export async function runJobTransaction(
@@ -507,7 +627,7 @@ export async function runJobTransaction(
   const now = new Date().toISOString();
 
   if (!adminDb) {
-    const current = controlPlaneJobs.get(jobId);
+    const current = controlPlaneJobs.get(jobId) || (await getJobFromNeon(jobId));
     if (!current) {
       const err: any = new Error(`JOB_NOT_FOUND: Job ${jobId} does not exist.`);
       err.status = 404;
@@ -525,47 +645,20 @@ export async function runJobTransaction(
     }
     if (updatedJob.status === 'READY') {
       const existingProp = mockPropertiesStore.get(updatedJob.propertyId) || { authorUid: updatedJob.ownerId };
-      if (existingProp.publishedArtifact?.publishedAt) {
-        const curPubTime = new Date(existingProp.publishedArtifact.publishedAt).getTime();
-        const thisJobCreatedTime = new Date(updatedJob.createdAt || 0).getTime();
-        if (existingProp.publishedArtifact.jobId !== updatedJob.id && curPubTime > thisJobCreatedTime) {
-          const err: any = new Error(`STALE_ATTEMPT_IGNORED: A newer reconstruction (${existingProp.publishedArtifact.jobId}) is already active for property ${updatedJob.propertyId}. Late-finishing job ${updatedJob.id} cannot overwrite active reconstruction.`);
-          err.status = 409;
-          err.code = 'STALE_ATTEMPT_IGNORED';
-          throw err;
-        }
-      }
+      assertNoNewerPublishedArtifact(existingProp.publishedArtifact, updatedJob);
       const nextVersion = (existingProp.activeVersion || 0) + 1;
       try {
+        const promoted = isNeonConfigured()
+          ? await promotePropertyInNeon(updatedJob, now)
+          : buildPromotedPropertyPointers(updatedJob, nextVersion, now);
         mockPropertiesStore.set(updatedJob.propertyId, {
           ...existingProp,
-          activeReconstructionId: `${updatedJob.id}_${updatedJob.attemptId || 'attempt_1'}`,
-          activeAttemptId: updatedJob.attemptId,
-          activeJobId: updatedJob.id,
-          activeManifestPath: updatedJob.manifestUrl || null,
-          activeVersion: nextVersion,
-          publishedArtifact: {
-            jobId: updatedJob.id,
-            attemptId: updatedJob.attemptId,
-            spzPath: updatedJob.representation?.gaussianSplat?.url || null,
-            glbPath: updatedJob.representation?.mesh?.url || null,
-            manifestUrl: updatedJob.manifestUrl || null,
-            manifestSha256: updatedJob.manifestSha256 || null,
-            publishedAt: now,
-            version: nextVersion,
-          },
-          threeDTour: {
-            status: 'ready',
-            activeAttemptId: updatedJob.attemptId,
-            activeJobId: updatedJob.id,
-            activeVersion: nextVersion,
-            assetUrl: updatedJob.representation?.gaussianSplat?.url || updatedJob.representation?.mesh?.url,
-            representation: updatedJob.representation,
-            source: 'photogrammetry',
-            updatedAt: now,
-          },
+          ...promoted,
         });
       } catch (storeErr: any) {
+        if (storeErr?.status === 409 || storeErr?.code === 'STALE_ATTEMPT_IGNORED') {
+          throw storeErr;
+        }
         const err: any = new Error(`PROMOTION_FAILED: Failed to update property pointer during promotion: ${storeErr.message}`);
         err.status = 502;
         err.code = 'PROMOTION_FAILED';
@@ -574,6 +667,9 @@ export async function runJobTransaction(
     }
     updatedJob.stateVersion = (current.stateVersion ?? 1) + 1;
     updatedJob.updatedAt = now;
+    if (isNeonConfigured()) {
+      await persistJobToNeon(updatedJob);
+    }
     controlPlaneJobs.set(jobId, updatedJob);
     return updatedJob;
   }
@@ -607,36 +703,11 @@ export async function runJobTransaction(
 
       if (updatedJob.attemptId) {
         const attemptDocRef = jobDocRef.collection('attempts').doc(updatedJob.attemptId);
-        tx.set(attemptDocRef, {
-          attemptId: updatedJob.attemptId,
-          jobId: updatedJob.id,
-          workerId: updatedJob.workerId || null,
-          status: updatedJob.status,
-          stage: updatedJob.stage || updatedJob.status,
-          progress: updatedJob.progress ?? 0,
-          updatedAt: now,
-          ...(updatedJob.completedAt ? { completedAt: updatedJob.completedAt } : {}),
-          ...(updatedJob.errorCode ? { errorCode: updatedJob.errorCode, errorMessage: updatedJob.errorMessage } : {}),
-        }, { merge: true });
+        tx.set(attemptDocRef, buildAttemptRecord(updatedJob, now), { merge: true });
       }
 
       if (updatedJob.status === 'READY' && updatedJob.representation) {
-        const assetPayload: any = {
-          id: updatedJob.propertyId,
-          propertyId: updatedJob.propertyId,
-          jobId: updatedJob.id,
-          attemptId: updatedJob.attemptId,
-          status: 'PUBLISHED',
-          representation: updatedJob.representation,
-          bounds: updatedJob.bounds || null,
-          qualityReport: updatedJob.qualityReport || null,
-          publishedAt: now,
-          createdAt: updatedJob.createdAt,
-          updatedAt: now,
-          currentVersionId: `${updatedJob.id}_${updatedJob.attemptId}`,
-          ...(updatedJob.manifestUrl ? { manifestUrl: updatedJob.manifestUrl } : {}),
-          ...(updatedJob.manifestSha256 ? { manifestSha256: updatedJob.manifestSha256 } : {}),
-        };
+        const assetPayload = buildThreeDAssetPayload(updatedJob, now);
 
         const propAssetDocRef = adminDb.collection('three_d_assets').doc(updatedJob.propertyId);
         tx.set(propAssetDocRef, assetPayload, { merge: true });
@@ -655,45 +726,10 @@ export async function runJobTransaction(
         const propSnap = await tx.get(propDocRef);
         const propData = propSnap.exists ? propSnap.data() : null;
 
-        if (propData?.publishedArtifact?.publishedAt) {
-          const curPubTime = new Date(propData.publishedArtifact.publishedAt).getTime();
-          const thisJobCreatedTime = new Date(updatedJob.createdAt || 0).getTime();
-          if (propData.publishedArtifact.jobId !== updatedJob.id && curPubTime > thisJobCreatedTime) {
-            const err: any = new Error(`STALE_ATTEMPT_IGNORED: A newer reconstruction (${propData.publishedArtifact.jobId}) is already active for property ${updatedJob.propertyId}. Late-finishing job ${updatedJob.id} cannot overwrite active reconstruction.`);
-            err.status = 409;
-            err.code = 'STALE_ATTEMPT_IGNORED';
-            throw err;
-          }
-        }
+        assertNoNewerPublishedArtifact(propData?.publishedArtifact, updatedJob);
         const nextVersion = (propData?.activeVersion || 0) + 1;
 
-        tx.set(propDocRef, {
-          activeReconstructionId: `${updatedJob.id}_${updatedJob.attemptId || 'attempt_1'}`,
-          activeAttemptId: updatedJob.attemptId,
-          activeJobId: updatedJob.id,
-          activeManifestPath: updatedJob.manifestUrl || null,
-          activeVersion: nextVersion,
-          publishedArtifact: {
-            jobId: updatedJob.id,
-            attemptId: updatedJob.attemptId,
-            spzPath: updatedJob.representation?.gaussianSplat?.url || null,
-            glbPath: updatedJob.representation?.mesh?.url || null,
-            manifestUrl: updatedJob.manifestUrl || null,
-            manifestSha256: updatedJob.manifestSha256 || null,
-            publishedAt: now,
-            version: nextVersion,
-          },
-          threeDTour: {
-            status: 'ready',
-            activeAttemptId: updatedJob.attemptId,
-            activeJobId: updatedJob.id,
-            activeVersion: nextVersion,
-            assetUrl: updatedJob.representation?.gaussianSplat?.url || updatedJob.representation?.mesh?.url,
-            representation: updatedJob.representation,
-            source: 'photogrammetry',
-            updatedAt: now,
-          },
-        }, { merge: true });
+        tx.set(propDocRef, buildPromotedPropertyPointers(updatedJob, nextVersion, now), { merge: true });
       }
 
       if (additionalWrites) {
@@ -712,7 +748,7 @@ export async function runJobTransaction(
 }
 
 /**
- * Retrieves job from Firestore Admin as authoritative source of truth,
+ * Retrieves job from Firestore Admin / Neon Postgres as authoritative source of truth,
  * updating the ephemeral in-memory cache upon read.
  */
 export async function getJobFromFirestoreOrMemory(jobId: string): Promise<ReconstructionJobPayload | null> {
@@ -733,230 +769,14 @@ export async function getJobFromFirestoreOrMemory(jobId: string): Promise<Recons
       throw new Error(`PERSISTENCE_FAILED: Failed to fetch job ${jobId} from Firestore: ${err.message}`);
     }
   }
+  if (isNeonConfigured()) {
+    const neonJob = await getJobFromNeon(jobId);
+    if (neonJob) {
+      controlPlaneJobs.set(jobId, neonJob);
+      return neonJob;
+    }
+  }
   return controlPlaneJobs.get(jobId) || null;
-}
-
-/**
- * Production-hardened Worker Shared Secret check (Zero Default Secret in Production)
- */
-function getWorkerSharedSecret(): string {
-  const secret = process.env.WORKER_SHARED_SECRET;
-  if (!secret) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('CONFIGURATION_ERROR: WORKER_SHARED_SECRET environment variable is mandatory in production.');
-    }
-    return 'hettety-worker-secret-internal';
-  }
-  return secret;
-}
-
-/**
- * Production-hardened GCS Private Key check (Zero Fake Key in Production)
- */
-function getGcsPrivateKey(): string {
-  const key = process.env.GCS_PRIVATE_KEY;
-  if (!key || !key.includes('BEGIN PRIVATE KEY')) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('CONFIGURATION_ERROR: GCS_PRIVATE_KEY containing RSA PEM private key is mandatory in production.');
-    }
-  }
-  return key || '';
-}
-
-/**
- * Authenticates request via Firebase Admin ID Token or Worker Secret
- * Disallows arbitrary x-user-id spoofing in production.
- */
-export async function authenticateRequest(req: any): Promise<{ uid: string; isAdmin: boolean; isWorker: boolean }> {
-  const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    throw new Error('AUTHENTICATION_REQUIRED: Missing or malformed Authorization Bearer header.');
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    throw new Error('AUTHENTICATION_REQUIRED: Empty Bearer token.');
-  }
-
-  // 1. Worker internal authentication (Principle of Least Privilege: worker daemon is NOT admin)
-  const workerSecret = getWorkerSharedSecret();
-  if (token === workerSecret) {
-    return { uid: 'worker-daemon', isAdmin: false, isWorker: true };
-  }
-
-  // 2. Unit testing harness ONLY
-  if (process.env.NODE_ENV === 'test') {
-    if (token === workerSecret || req.headers?.['x-worker-token'] === 'true') {
-      return { uid: 'worker-daemon', isAdmin: false, isWorker: true };
-    }
-    const testUid = req.headers?.['x-user-id'] || token;
-    return { uid: testUid, isAdmin: testUid.includes('admin') || token.includes('admin'), isWorker: false };
-  }
-
-  // 3. Strict Production Firebase Admin ID Token Verification
-  const { adminAuth } = await getAdminServices();
-  if (!adminAuth) {
-    throw new Error('AUTHENTICATION_FAILED: Firebase Admin Auth service unavailable.');
-  }
-
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return {
-      uid: decodedToken.uid,
-      isAdmin: Boolean(decodedToken.admin || decodedToken.role === 'admin'),
-      isWorker: false,
-    };
-  } catch (err: any) {
-    throw new Error(`AUTHENTICATION_FAILED: Invalid or expired Firebase ID token: ${err.message}`);
-  }
-}
-
-/**
- * Validates property ownership with strict fail-closed security.
- * Missing property -> 404 PROPERTY_NOT_FOUND
- * Unowned property -> 403 FORBIDDEN
- * Database error -> 503 DATABASE_ERROR (Never fails open!)
- */
-export async function validatePropertyOwnership(
-  propertyId: string,
-  uid: string,
-  isAdmin: boolean
-): Promise<{ allowed: boolean; status?: number; reason?: string }> {
-  if (isAdmin) return { allowed: true };
-
-  // Explicit test mock bypass for predefined test IDs
-  if (process.env.NODE_ENV === 'test') {
-    if (mockPropertiesStore.has(propertyId)) {
-      const prop = mockPropertiesStore.get(propertyId)!;
-      if (prop.authorUid !== uid) {
-        return { allowed: false, status: 403, reason: 'FORBIDDEN: You do not own this property.' };
-      }
-      return { allowed: true };
-    }
-    if (propertyId.startsWith('prop-unowned-')) {
-      return { allowed: false, status: 403, reason: 'FORBIDDEN: You do not own this property.' };
-    }
-    if (propertyId.startsWith('prop-missing-')) {
-      return { allowed: false, status: 404, reason: `PROPERTY_NOT_FOUND: Property ${propertyId} does not exist.` };
-    }
-    if (propertyId.startsWith('prop-api-') || propertyId.startsWith('prop-client-') || propertyId.startsWith('prop-test-')) {
-      return { allowed: true };
-    }
-  }
-
-  const { adminDb } = await getAdminServices();
-  if (!adminDb) {
-    if (process.env.NODE_ENV === 'test') {
-      return { allowed: true };
-    }
-    return {
-      allowed: false,
-      status: 503,
-      reason: 'DATABASE_UNAVAILABLE: Firestore Admin SDK is not initialized.',
-    };
-  }
-
-  try {
-    const docSnap = await adminDb.collection('properties').doc(propertyId).get();
-    if (!docSnap.exists) {
-      return {
-        allowed: false,
-        status: 404,
-        reason: `PROPERTY_NOT_FOUND: Property ${propertyId} does not exist.`,
-      };
-    }
-    const data = docSnap.data();
-    const ownerUid = data?.authorUid || data?.ownerId;
-    if (!ownerUid || ownerUid !== uid) {
-      return {
-        allowed: false,
-        status: 403,
-        reason: 'FORBIDDEN: You do not have ownership permission for this property.',
-      };
-    }
-    return { allowed: true };
-  } catch (err: any) {
-    // Fail-closed!
-    console.error(`[ControlPlane] Error querying property ${propertyId}:`, err);
-    return {
-      allowed: false,
-      status: 503,
-      reason: `OWNERSHIP_VERIFICATION_FAILED: ${err.message}`,
-    };
-  }
-}
-
-/**
- * Generates an authentic Google Cloud Storage V4 Signed PUT URL
- * Strictly uses RSA-SHA256 signing with Google Service Account private key in production.
- */
-export function generateV4SignedUploadUrl(
-  bucket: string,
-  storagePath: string,
-  contentType: string,
-  expiresSeconds = 900
-): { uploadUrl: string; expiresAt: string; storagePath: string } {
-  const privateKeyPem = getGcsPrivateKey();
-  const clientEmail = process.env.GCS_CLIENT_EMAIL || (process.env.NODE_ENV === 'production' ? '' : 'hettety-storage-signer@hettety-prod.iam.gserviceaccount.com');
-  
-  if (process.env.NODE_ENV === 'production' && !clientEmail) {
-    throw new Error('CONFIGURATION_ERROR: GCS_CLIENT_EMAIL is mandatory in production.');
-  }
-
-  const now = new Date();
-  const dateStr = now.toISOString().replace(/[:-]|\.\d{3}/g, ''); // YYYYMMDDTHHMMSSZ
-  const dateOnly = dateStr.slice(0, 8);
-
-  const credential = `${clientEmail}/${dateOnly}/auto/storage/goog4_request`;
-  const signedHeaders = 'content-type;host';
-  const host = `${bucket}.storage.googleapis.com`;
-
-  // Canonical query parameters
-  const queryParams = new URLSearchParams({
-    'X-Goog-Algorithm': 'GOOG4-RSA-SHA256',
-    'X-Goog-Credential': credential,
-    'X-Goog-Date': dateStr,
-    'X-Goog-Expires': String(expiresSeconds),
-    'X-Goog-SignedHeaders': signedHeaders,
-  });
-
-  const canonicalRequest = [
-    'PUT',
-    `/${encodeURI(storagePath)}`,
-    queryParams.toString(),
-    `content-type:${contentType}`,
-    `host:${host}`,
-    '',
-    signedHeaders,
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-
-  // Compute V4 string to sign
-  const stringToSign = [
-    'GOOG4-RSA-SHA256',
-    dateStr,
-    `${dateOnly}/auto/storage/goog4_request`,
-    crypto.createHash('sha256').update(canonicalRequest).digest('hex'),
-  ].join('\n');
-
-  let signature: string;
-  if (privateKeyPem && privateKeyPem.includes('BEGIN PRIVATE KEY')) {
-    // Authentic RSA-SHA256 signing using Service Account PEM private key
-    const signer = crypto.createSign('RSA-SHA256');
-    signer.update(stringToSign);
-    signature = signer.sign(privateKeyPem, 'hex');
-  } else {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('CONFIGURATION_ERROR: Cannot sign GCS V4 URLs in production without GCS_PRIVATE_KEY.');
-    }
-    signature = crypto.createHash('sha256').update(`test-sig:${stringToSign}`).digest('hex');
-  }
-
-  queryParams.set('X-Goog-Signature', signature);
-
-  const uploadUrl = `https://${host}/${encodeURI(storagePath)}?${queryParams.toString()}`;
-  const expiresAt = new Date(now.getTime() + expiresSeconds * 1000).toISOString();
-
-  return { uploadUrl, expiresAt, storagePath };
 }
 
 let mockRedisClientInstance: any = null;
@@ -1009,10 +829,7 @@ export async function enqueueToRedis(
 
   try {
     if (!client) {
-      const redisPkg = 're' + 'dis';
-      const redisModule = await import(/* @vite-ignore */ redisPkg);
-      client = redisModule.createClient({ url });
-      await client.connect();
+      client = await createConnectedRedisClient(url);
       shouldQuit = true;
     }
 
@@ -1091,22 +908,40 @@ export async function enqueueToRedis(
  * Vercel Serverless Function / Express Handler
  */
 export default async function handler(req: any, res: any) {
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
   if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed. Use GET or POST.' });
   }
 
   try {
-    const action = req.query?.action || req.body?.action || (req.method === 'GET' ? 'get-job' : 'create-job');
+    const parsedBody = parseJsonBodyStrict(req);
+    if (!parsedBody.ok) {
+      return res.status(400).json({ error: parsedBody.error });
+    }
+    const body = parsedBody.data;
+    if (typeof req.body === 'string') {
+      req.body = body;
+    }
+    const action = req.query?.action || body.action || (req.method === 'GET' ? 'get-job' : 'create-job');
 
     // 0a. Action: METRICS / OBSERVABILITY TELEMETRY (Prometheus & JSON)
     if (action === 'metrics' || action === 'get-metrics') {
+      const hasAuthHeader = Boolean(req.headers?.authorization || req.headers?.Authorization);
+      if (process.env.NODE_ENV !== 'test' || hasAuthHeader) {
+        const auth = await authenticateRequest(req);
+        if (!auth.isAdmin && !auth.isWorker) {
+          return res.status(403).json({ error: 'FORBIDDEN: Admin or worker authentication required for metrics.' });
+        }
+      }
       const isPrometheus = req.headers?.accept === 'text/plain' || req.query?.format === 'prometheus';
       if (isPrometheus) {
         if (res.setHeader) {
           res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
         }
-        const body = formatControlPlanePrometheus();
-        return res.status(200).send ? res.status(200).send(body) : res.status(200).end(body);
+        const metricsText = formatControlPlanePrometheus();
+        return res.status(200).send ? res.status(200).send(metricsText) : res.status(200).end(metricsText);
       }
       return res.status(200).json({
         success: true,
@@ -1189,8 +1024,8 @@ export default async function handler(req: any, res: any) {
       if (type !== 'video' && files.length < minPhotos) {
         return res.status(400).json({ error: `INVALID_REQUEST: Minimum ${minPhotos} photos required for genuine 3D reconstruction.` });
       }
-      if (files.length > 500) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: Maximum 500 photos allowed per reconstruction capture session.' });
+      if (files.length > MAX_UPLOAD_FILES_PER_SESSION) {
+        return res.status(400).json({ error: `INVALID_REQUEST: Maximum ${MAX_UPLOAD_FILES_PER_SESSION} photos allowed per reconstruction capture session.` });
       }
 
       // Active property quota: prevent runaway concurrent processing
@@ -1206,79 +1041,14 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      // Content size validation & duplicate detection
-      let totalAlbumBytes = 0;
-      const seenNames = new Set<string>();
-      const seenChecksums = new Set<string>();
-      const maxPhotoBytes = 50 * 1024 * 1024; // 50 MB
-      const maxVideoBytes = 500 * 1024 * 1024; // 500 MB
-      const maxTotalAlbumBytes = 2 * 1024 * 1024 * 1024; // 2 GB
-
-      const allowedPhotoMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/heic'];
-      const allowedVideoMimes = ['video/mp4', 'video/quicktime', 'video/webm'];
-
-      for (const f of files) {
-        if (f.mimeType) {
-          const mime = String(f.mimeType).toLowerCase();
-          const isPhoto = type !== 'video';
-          const valid = isPhoto ? allowedPhotoMimes.includes(mime) : allowedVideoMimes.includes(mime);
-          if (!valid) {
-            return res.status(400).json({
-              error: `INVALID_FILE_TYPE: Unsupported MIME type '${f.mimeType}' for ${type || 'photos'} reconstruction. Allowed: ${(isPhoto ? allowedPhotoMimes : allowedVideoMimes).join(', ')}.`,
-            });
-          }
-        }
-        if (f.name) {
-          const rawName = String(f.name);
-          const baseName = path.basename(rawName.replace(/\\/g, '/'));
-          const ext = path.extname(baseName).toLowerCase();
-          const allowedExts = type === 'video'
-            ? ['.mp4', '.mov', '.webm']
-            : ['.jpg', '.jpeg', '.png', '.webp', '.heic'];
-          if (!ext || !allowedExts.includes(ext)) {
-            return res.status(400).json({
-              error: `INVALID_FILENAME: Filename '${f.name}' must have a valid extension (${allowedExts.join(', ')}).`,
-            });
-          }
-        }
-        const size = Number(f.sizeBytes || 0);
-        if (f.sizeBytes !== undefined && (size < 0 || !isFinite(size))) {
-          return res.status(400).json({
-            error: `INVALID_FILE_SIZE: File '${f.name || 'unnamed'}' must have a valid size in bytes.`,
-          });
-        }
-        const maxSingle = type === 'video' ? maxVideoBytes : maxPhotoBytes;
-        if (size > maxSingle) {
-          return res.status(400).json({
-            error: `FILE_TOO_LARGE: File ${f.name || 'unnamed'} (${Math.round(size / (1024 * 1024))}MB) exceeds single file limit of ${Math.round(maxSingle / (1024 * 1024))}MB.`
-          });
-        }
-        totalAlbumBytes += size;
-
-        if (f.name) {
-          const normName = String(f.name).toLowerCase().trim();
-          if (seenNames.has(normName)) {
-            return res.status(400).json({
-              error: `DUPLICATE_FILE_DETECTED: Duplicate file name '${f.name}' in capture manifest.`
-            });
-          }
-          seenNames.add(normName);
-        }
-        if (f.checksum) {
-          const normSum = String(f.checksum).toLowerCase().trim();
-          if (seenChecksums.has(normSum)) {
-            return res.status(400).json({
-              error: `DUPLICATE_FILE_DETECTED: Duplicate file checksum '${f.checksum}' in capture manifest.`
-            });
-          }
-          seenChecksums.add(normSum);
-        }
-      }
-
-      if (totalAlbumBytes > maxTotalAlbumBytes) {
-        return res.status(400).json({
-          error: `CAPTURE_PAYLOAD_EXCEEDED: Total capture size (${(totalAlbumBytes / (1024 * 1024 * 1024)).toFixed(2)}GB) exceeds 2GB maximum limit.`
-        });
+      // Content size validation & duplicate detection (via shared uploadPolicy)
+      const manifestCheck = validateUploadManifestFiles(files, {
+        type,
+        rejectTraversalInFilename: false,
+        checkDuplicateChecksums: true,
+      });
+      if (!manifestCheck.ok) {
+        return res.status(manifestCheck.status).json({ error: manifestCheck.error });
       }
 
       const ownership = await validatePropertyOwnership(propertyId, auth.uid, auth.isAdmin);
@@ -1612,13 +1382,7 @@ export default async function handler(req: any, res: any) {
           throw new Error('Failed to enqueue reconstruction job to worker stream.');
         }
       } catch (enqueueErr: any) {
-        await runJobTransaction(jobId, (current) => {
-          current.status = 'FAILED';
-          current.stage = 'QUEUE_FAILED';
-          current.errorCode = 'REDIS_ENQUEUE_FAILED';
-          current.errorMessage = enqueueErr.message || 'Failed to enqueue reconstruction job to worker stream.';
-          return { updatedJob: current };
-        });
+        await failJobEnqueue(jobId, enqueueErr.message || 'Failed to enqueue reconstruction job to worker stream.');
         return res.status(503).json({
           error: `QUEUE_UNAVAILABLE: ${enqueueErr.message || 'Failed to enqueue reconstruction job to worker queue. Please retry later.'}`,
           jobId: updatedJob.id,
@@ -1637,7 +1401,7 @@ export default async function handler(req: any, res: any) {
     }
 
     // 3. Action: RETRY JOB (Atomic & Enqueue-Aware)
-    if (action === 'retry') {
+    if (action === 'retry' || action === 'retry-job') {
       const auth = await authenticateRequest(req);
       if (auth.isWorker) {
         return res.status(403).json({ error: 'FORBIDDEN: Worker tokens cannot retry reconstruction jobs.' });
@@ -1685,13 +1449,7 @@ export default async function handler(req: any, res: any) {
           throw new Error('Failed to enqueue retry to worker stream.');
         }
       } catch (enqueueErr: any) {
-        await runJobTransaction(jobId, (current) => {
-          current.status = 'FAILED';
-          current.stage = 'QUEUE_FAILED';
-          current.errorCode = 'REDIS_ENQUEUE_FAILED';
-          current.errorMessage = enqueueErr.message || 'Failed to enqueue retry to worker stream.';
-          return { updatedJob: current };
-        });
+        await failJobEnqueue(jobId, enqueueErr.message || 'Failed to enqueue retry to worker stream.');
         return res.status(503).json({
           error: `QUEUE_UNAVAILABLE: ${enqueueErr.message || 'Failed to enqueue retry to worker queue.'}`,
           jobId: updatedJob.id,
@@ -1711,7 +1469,7 @@ export default async function handler(req: any, res: any) {
     }
 
     // 4. Action: CANCEL JOB
-    if (action === 'cancel') {
+    if (action === 'cancel' || action === 'cancel-job') {
       const auth = await authenticateRequest(req);
       if (auth.isWorker) {
         return res.status(403).json({ error: 'FORBIDDEN: Worker tokens cannot cancel reconstruction jobs.' });
@@ -1742,18 +1500,21 @@ export default async function handler(req: any, res: any) {
       });
 
       if (process.env.REDIS_URL && !process.env.REDIS_URL.startsWith('mock://')) {
+        let cancelClient: any = null;
         try {
-          const redisPkg = 're' + 'dis';
-          const redisModule = await import(/* @vite-ignore */ redisPkg);
-          const client = redisModule.createClient({ url: process.env.REDIS_URL });
-          await client.connect();
-          await client.set(`hettety:job:${jobId}:cancel`, '1', { EX: 3600 });
+          cancelClient = await createConnectedRedisClient(process.env.REDIS_URL);
+          await cancelClient.set(`hettety:job:${jobId}:cancel`, '1', { EX: 3600 });
           if (updatedJob.attemptId) {
-            await client.set(`hettety:job:${jobId}:cancel_${updatedJob.attemptId}`, '1', { EX: 3600 });
+            await cancelClient.set(`hettety:job:${jobId}:cancel_${updatedJob.attemptId}`, '1', { EX: 3600 });
           }
-          await client.quit();
         } catch (e) {
           console.debug('Redis cancellation flag note:', e);
+        } finally {
+          if (cancelClient) {
+            try {
+              await cancelClient.quit();
+            } catch (_) {}
+          }
         }
       }
 
@@ -1772,7 +1533,7 @@ export default async function handler(req: any, res: any) {
       const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
       const providedSecret = authHeader.replace(/^Bearer\s+/i, '').trim();
       const isTestWorkerAuth = process.env.NODE_ENV === 'test' && Boolean(req.headers?.['x-worker-auth'] || req.headers?.['x-worker-token'] === 'true');
-      if (!isTestWorkerAuth && providedSecret !== workerSecret) {
+      if (!isTestWorkerAuth && !timingSafeTokenEquals(providedSecret, workerSecret)) {
         return res.status(401).json({ error: 'UNAUTHORIZED: Invalid or missing worker secret token.' });
       }
 
@@ -1791,18 +1552,7 @@ export default async function handler(req: any, res: any) {
           err.status = 409;
           throw err;
         }
-
-        if (current.attemptId && attemptId && current.attemptId !== attemptId) {
-          const err: any = new Error(`STALE_ATTEMPT_IGNORED: Stale attempt ${attemptId}.`);
-          err.status = 409;
-          throw err;
-        }
-
-        if (current.workerId && workerId && current.workerId !== workerId) {
-          const err: any = new Error(`WORKER_MISMATCH_IGNORED: Callback from mismatched worker ${workerId}.`);
-          err.status = 409;
-          throw err;
-        }
+        assertAttemptAndWorkerMatch(current, attemptId, workerId, false);
 
         current.lastHeartbeatAt = nowIso;
         return { updatedJob: current };
@@ -1826,7 +1576,7 @@ export default async function handler(req: any, res: any) {
       const providedSecret = authHeader.replace(/^Bearer\s+/i, '').trim();
 
       const isTestWorkerAuth = process.env.NODE_ENV === 'test' && Boolean(req.headers?.['x-worker-auth'] || req.headers?.['x-worker-token'] === 'true');
-      if (!isTestWorkerAuth && providedSecret !== workerSecret) {
+      if (!isTestWorkerAuth && !timingSafeTokenEquals(providedSecret, workerSecret)) {
         return res.status(401).json({ error: 'UNAUTHORIZED: Invalid or missing worker secret token.' });
       }
 
@@ -1893,37 +1643,12 @@ export default async function handler(req: any, res: any) {
         return res.status(400).json({ error: `PROPERTY_MISMATCH: Property ${propertyId} does not match job ${job.propertyId}.` });
       }
 
-      // Verify Attempt ID (Attempt Isolation — reject stale crashed workers from older attempts)
-      if (job.attemptId) {
-        if (!effectiveAttemptId && (process.env.NODE_ENV === 'production' || req.headers?.['x-require-identifiers'] === 'true' || req.body?.requireIdentifiers === true)) {
-          return res.status(409).json({
-            error: `STALE_ATTEMPT_IGNORED: Worker callback must specify current active attemptId ${job.attemptId}.`,
-            errorCode: 'STALE_ATTEMPT_IGNORED',
-          });
-        }
-        if (effectiveAttemptId && effectiveAttemptId !== job.attemptId) {
-          return res.status(409).json({
-            error: `STALE_ATTEMPT_IGNORED: Callback attempt ${effectiveAttemptId} is stale. Current active attempt is ${job.attemptId}.`,
-            errorCode: 'STALE_ATTEMPT_IGNORED',
-          });
-        }
-      }
-
-      // Enforce worker identity: lock to the first bound workerId; reject competing or mismatched workers
-      if (job.workerId) {
-        if (!effectiveWorkerId && (process.env.NODE_ENV === 'production' || req.headers?.['x-require-identifiers'] === 'true' || req.body?.requireIdentifiers === true)) {
-          return res.status(409).json({
-            error: `WORKER_MISMATCH_IGNORED: Worker callback must specify bound workerId ${job.workerId}.`,
-            errorCode: 'WORKER_MISMATCH_IGNORED',
-          });
-        }
-        if (effectiveWorkerId && job.workerId !== effectiveWorkerId) {
-          return res.status(409).json({
-            error: `WORKER_MISMATCH_IGNORED: Job ${jobId} is currently assigned to worker ${job.workerId}. Callback from worker ${effectiveWorkerId} was rejected.`,
-            errorCode: 'WORKER_MISMATCH_IGNORED',
-          });
-        }
-      }
+      // Verify active attempt and bound worker (Attempt Isolation & Worker Locking)
+      const requireIdentifiers =
+        process.env.NODE_ENV === 'production' ||
+        req.headers?.['x-require-identifiers'] === 'true' ||
+        req.body?.requireIdentifiers === true;
+      assertAttemptAndWorkerMatch(job, effectiveAttemptId, effectiveWorkerId, requireIdentifiers);
 
       const currentStatus = job.status;
 
@@ -2018,15 +1743,9 @@ export default async function handler(req: any, res: any) {
         }
 
         // Server-Side Storage Object Re-Verification (Fail Closed)
-        const candidateStorageRoots = [
-          path.resolve(process.cwd(), 'storage', 'spatial_assets'),
-          path.resolve(process.cwd(), 'hettety-3d-worker', 'storage', 'spatial_assets'),
-          path.resolve(process.cwd(), 'storage'),
-        ];
-
         const verifyLocalFileHash = (relPath: string, expectedHash: string): { verified: boolean; error?: string } => {
           let found = false;
-          for (const root of candidateStorageRoots) {
+          for (const root of CANDIDATE_STORAGE_ROOTS) {
             const fullPath = path.resolve(root, relPath);
             if (fs.existsSync(fullPath)) {
               found = true;
@@ -2183,7 +1902,7 @@ export default async function handler(req: any, res: any) {
               return res.status(422).json({ error: manifestCheck.error });
             }
           }
-          for (const root of candidateStorageRoots) {
+          for (const root of CANDIDATE_STORAGE_ROOTS) {
             const fullManifestPath = path.resolve(root, manifestPath);
             if (fs.existsSync(fullManifestPath)) {
               try {
@@ -2205,18 +1924,7 @@ export default async function handler(req: any, res: any) {
         }
 
         // Verify active attempt and bound worker before promotion (Fail Closed)
-        if (job.attemptId && attemptId && job.attemptId !== attemptId) {
-          return res.status(409).json({
-            error: `STALE_ATTEMPT_IGNORED: Callback attempt ${attemptId} is stale. Current active attempt is ${job.attemptId}.`,
-            errorCode: 'STALE_ATTEMPT_IGNORED',
-          });
-        }
-        if (job.workerId && workerId && job.workerId !== workerId) {
-          return res.status(409).json({
-            error: `WORKER_MISMATCH_IGNORED: Job ${jobId} is currently assigned to worker ${job.workerId}. Callback from worker ${workerId} was rejected.`,
-            errorCode: 'WORKER_MISMATCH_IGNORED',
-          });
-        }
+        assertAttemptAndWorkerMatch(job, attemptId, workerId, false);
 
         // Cross-Job Stale Protection: Ensure no newer reconstruction has already been published for this property
         let activePropertyArtifact = mockPropertiesStore.get(job.propertyId)?.publishedArtifact;
@@ -2228,20 +1936,18 @@ export default async function handler(req: any, res: any) {
               if (pSnap.exists) {
                 activePropertyArtifact = pSnap.data()?.publishedArtifact;
               }
+            } else if (isNeonConfigured()) {
+              await ensureNeonSchema();
+              const sql = getNeonSql();
+              const propRows = (await sql`
+                SELECT raw_payload FROM properties WHERE id = ${job.propertyId} LIMIT 1
+              `) as Record<string, any>[];
+              activePropertyArtifact = propRows[0]?.raw_payload?.publishedArtifact;
             }
           } catch (_) {}
         }
 
-        if (activePropertyArtifact && activePropertyArtifact.publishedAt) {
-          const currentPublishedTime = new Date(activePropertyArtifact.publishedAt).getTime();
-          const thisJobCreatedTime = new Date(job.createdAt || 0).getTime();
-          if (activePropertyArtifact.jobId !== job.id && currentPublishedTime > thisJobCreatedTime) {
-            return res.status(409).json({
-              error: `STALE_ATTEMPT_IGNORED: A newer reconstruction (${activePropertyArtifact.jobId}) is already active for property ${job.propertyId}. Late-finishing job ${job.id} cannot overwrite active reconstruction.`,
-              errorCode: 'STALE_ATTEMPT_IGNORED',
-            });
-          }
-        }
+        assertNoNewerPublishedArtifact(activePropertyArtifact, job);
 
         // Invariant: Zero mutable file copying to shared paths.
         // Attempt artifacts remain strictly immutable under properties/${job.propertyId}/3d/${job.id}/${attemptId}/
@@ -2262,17 +1968,8 @@ export default async function handler(req: any, res: any) {
           throw err;
         }
 
-        if (current.attemptId && attemptId && current.attemptId !== attemptId) {
-          const err: any = new Error(`STALE_ATTEMPT_IGNORED: Callback attempt ${attemptId} is stale. Current active attempt is ${current.attemptId}.`);
-          err.status = 409;
-          throw err;
-        }
-
-        if (current.workerId && workerId && current.workerId !== workerId) {
-          const err: any = new Error(`WORKER_MISMATCH_IGNORED: Job ${jobId} is currently assigned to worker ${current.workerId}. Callback from worker ${workerId} was rejected.`);
-          err.status = 409;
-          throw err;
-        } else if (workerId) {
+        assertAttemptAndWorkerMatch(current, attemptId, workerId, false);
+        if (workerId) {
           current.workerId = workerId;
         }
 
@@ -2385,13 +2082,7 @@ export async function cleanupHistoricalAttempts(propertyId: string, retainCount 
 
   result.activeRetained = activeAttemptId ? `${activeJobId || 'job'}/${activeAttemptId}` : null;
 
-  const candidateStorageRoots = [
-    path.resolve(process.cwd(), 'storage', 'spatial_assets'),
-    path.resolve(process.cwd(), 'hettety-3d-worker', 'storage', 'spatial_assets'),
-    path.resolve(process.cwd(), 'storage'),
-  ];
-
-  for (const root of candidateStorageRoots) {
+  for (const root of CANDIDATE_STORAGE_ROOTS) {
     const prop3dDir = path.resolve(root, 'properties', propertyId, '3d');
     if (!fs.existsSync(prop3dDir)) continue;
 

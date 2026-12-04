@@ -45,7 +45,7 @@ export interface AIRequest {
   model?: string;
 }
 
-export interface AIResponse {
+interface AIResponse {
   /** The model's reply as plain text (JSON string when JSON was requested). */
   text: string;
   /** Which provider/model actually served the request — useful for debugging. */

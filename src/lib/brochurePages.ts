@@ -144,8 +144,3 @@ export async function pickBrochurePages(file: File, maxPages = 8): Promise<Picke
     await doc.destroy();
   }
 }
-
-/** Exported for tests: which pages would be chosen for this text, in order. */
-export function scorePageText(text: string): number {
-  return (text.match(SIGNAL) || []).length;
-}

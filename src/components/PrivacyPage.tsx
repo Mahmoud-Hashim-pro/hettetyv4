@@ -34,13 +34,13 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
             <div className="w-12 h-12 rounded-xl bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-accent-400 flex items-center justify-center mb-4">
               <Lock className="w-6 h-6" />
             </div>
-            <h3 className="font-bold text-slate-900 dark:text-white text-base mb-2">
-              {isRtl ? 'تشفير الخزنة الرقمية' : 'Vault-Grade Encryption'}
-            </h3>
+            <h2 className="font-bold text-slate-900 dark:text-white text-base mb-2">
+              {isRtl ? 'نقل وحفظ محمي بالصلاحيات' : 'Access-Controlled Document Storage'}
+            </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               {isRtl
-                ? 'عقود الملكية والمستندات القانونية مشفرة ببروتوكول AES-256 مع وصول مقتصر حصرياً على المالك والمستشار المعتمد.'
-                : 'Title deeds and legal contracts are encrypted using AES-256, strictly restricted to the verified owner and verified legal advisors.'}
+                ? 'تُرسل المستندات عبر اتصال مشفّر (HTTPS/TLS) وتُحفظ في مسار حسابك مع فحص الصلاحيات على الخادم لصاحب الحساب وفريق المراجعة المختص.'
+                : 'Documents are transmitted over HTTPS/TLS and stored in account-scoped cloud storage with server-side access checks limited to the account owner and HETTETY reviewers.'}
             </p>
           </div>
 
@@ -48,9 +48,9 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
             <div className="w-12 h-12 rounded-xl bg-accent-50 dark:bg-accent-900/30 text-accent-600 dark:text-accent-400 flex items-center justify-center mb-4">
               <Eye className="w-6 h-6" />
             </div>
-            <h3 className="font-bold text-slate-900 dark:text-white text-base mb-2">
+            <h2 className="font-bold text-slate-900 dark:text-white text-base mb-2">
               {isRtl ? 'خصوصية المسح ثلاثي الأبعاد (3D)' : '3D Spatial Scan Privacy'}
-            </h3>
+            </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               {isRtl
                 ? 'طمس تلقائي للوجوه واللوحات والمعلومات الحساسة في جولات Gaussian Splatting والبانوراما قبل المعالجة والنشر.'
@@ -62,9 +62,9 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
             <div className="w-12 h-12 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-4">
               <CheckCircle2 className="w-6 h-6" />
             </div>
-            <h3 className="font-bold text-slate-900 dark:text-white text-base mb-2">
+            <h2 className="font-bold text-slate-900 dark:text-white text-base mb-2">
               {isRtl ? 'حقوق المستخدم والتحكم' : 'Full User Data Ownership'}
-            </h3>
+            </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               {isRtl
                 ? 'حق كامل في تصدير البيانات أو تعديلها أو حذفها نهائياً بضغطة زر واحدة وفقاً للمادة 12 من قانون البيانات المصري.'
@@ -94,7 +94,7 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
                 {isRtl ? 'الاسم الكامل، رقم الهاتف المصري، البريد الإلكتروني الموثق، وبيانات المصادقة.' : 'Full name, Egyptian mobile number, verified email address, and authentication tokens.'}
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-white">{isRtl ? 'المستندات العقارية القانونية:' : 'Real Estate Legal Vault Docs:'}</strong>{' '}
+                <strong className="text-slate-900 dark:text-white">{isRtl ? 'المستندات العقارية القانونية:' : 'Real Estate Legal Documents:'}</strong>{' '}
                 {isRtl ? 'عقود البيع الابتدائية، تسلسل الملكية، طلبات الشهر العقاري، والتراخيص المرفوعة اختيارياً للفحص القانوني.' : 'Preliminary purchase contracts, title deed histories, and registration applications uploaded for verification.'}
               </li>
               <li>
@@ -124,33 +124,33 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800">
-                  <h4 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
                     {isRtl ? '1. الاستشارات ومطابقة الوحدات' : '1. Advisory & Matching'}
-                  </h4>
+                  </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {isRtl ? 'توليد توصيات استثمارية محايدة وحساب العائد الإيجاري المتوقع بدقة.' : 'Generating unbiased investment guidance and calculating realistic rental yields.'}
                   </p>
                 </div>
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800">
-                  <h4 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
                     {isRtl ? '2. إعادة البناء ثلاثي الأبعاد' : '2. 3D Digital Twin Processing'}
-                  </h4>
+                  </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {isRtl ? 'معالجة الفيديو عبر خوارزميات COLMAP و3DGS لإنشاء نماذج تفاعلية حقيقية.' : 'Processing walkthrough videos through COLMAP and 3DGS pipelines for interactive tours.'}
                   </p>
                 </div>
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800">
-                  <h4 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
                     {isRtl ? '3. التدقيق القانوني ومنع الاحتيال' : '3. Legal Due Diligence'}
-                  </h4>
+                  </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {isRtl ? 'التأكد من خلو العقار من النزاعات ومطابقة أرقام التراخيص الوزارية.' : 'Verifying absence of encumbrances and validating ministerial decree numbers.'}
                   </p>
                 </div>
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800">
-                  <h4 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1">
                     {isRtl ? '4. سرية التعاقد والحجز' : '4. Contract Confidentiality'}
-                  </h4>
+                  </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {isRtl ? 'تسجيل طلبات الحجز وخطط الأقساط دون مشاركة بيانات الاتصال مع أطراف ثالثة دون إذنك.' : 'Registering EOI reservation requests without sharing your contacts without consent.'}
                   </p>
@@ -159,12 +159,12 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
             </div>
           </section>
 
-          {/* Section 3: Legal Compliance & Storage Vault */}
+          {/* Section 3: Legal Compliance & Document Security */}
           <section className="bg-white dark:bg-slate-900 rounded-3xl p-8 sm:p-10 border border-slate-200 dark:border-slate-800 shadow-xs">
             <div className="flex items-center gap-3 mb-6">
               <span className="flex items-center justify-center w-8 h-8 rounded-xl bg-brand-100 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300 font-bold text-sm">3</span>
               <h2 className={`text-xl sm:text-2xl font-black text-slate-900 dark:text-white ${isRtl ? 'font-cairo' : 'uppercase tracking-tight'}`}>
-                {isRtl ? 'أمن المستندات وقانون حماية البيانات المصري (151 لسنة 2020)' : 'Legal Vault Security & Egyptian Law 151/2020'}
+                {isRtl ? 'أمن المستندات وقانون حماية البيانات المصري (151 لسنة 2020)' : 'Document Security & Egyptian Law 151/2020'}
               </h2>
             </div>
             <div className="space-y-4 text-slate-600 dark:text-slate-300 text-sm sm:text-base leading-relaxed font-medium">
@@ -174,7 +174,7 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
                   : 'Hettety complies strictly with Egyptian Personal Data Protection Law No. 151 of 2020 and enforces the following technical safeguards:'}
               </p>
               <ul className="list-disc list-inside space-y-2 ms-4">
-                <li>{isRtl ? 'فصل تام في قواعد البيانات بين الوسائط التسويقية العامة والوثائق القانونية الخاصة المحفوظة في خزنة التخزين السحابي المشفّرة (Encrypted Object Storage Vault).' : 'Strict isolation between public marketing media and private title deeds stored in AES-256 encrypted cloud object storage vaults.'}</li>
+                <li>{isRtl ? 'فصل تام بين الوسائط التسويقية العامة والوثائق القانونية الخاصة المحفوظة تحت مسارات خاصة بروابط وصول مؤقتة في التخزين السحابي (Object Storage).' : 'Strict isolation between public marketing media and private title deeds stored under private object storage paths with time-limited presigned URLs.'}</li>
                 <li>{isRtl ? 'تخزين البيانات التشغيلية والعقارية على قاعدة بيانات Neon Serverless Postgres مشفّرة عبر TLS مع ضوابط ملكية صارمة على مستوى السجل تمنع أي مستخدم من الوصول لبيانات أو مستندات غير مملوكة له.' : 'Operational and property records stored in TLS-encrypted Neon Serverless Postgres with strict server-side ownership controls preventing cross-tenant data or document exposure.'}</li>
                 <li>{isRtl ? 'تسجيل ومراقبة كاملة لعمليات الدخول والتعديل (Audit Logging) في قاعدة بيانات Neon لكل وصول للمستندات الحساسة.' : 'Comprehensive audit logging persisted in Neon Postgres capturing all read and write accesses to sensitive property title deeds.'}</li>
               </ul>
@@ -185,9 +185,9 @@ const PrivacyPage: React.FC<PrivacyPageProps> = ({ t, isRtl }) => {
           <section className="bg-gradient-to-br from-brand-900 to-slate-900 text-white rounded-3xl p-8 sm:p-10 shadow-lg">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
               <div>
-                <h3 className="text-xl sm:text-2xl font-black mb-2">
+                <h2 className="text-xl sm:text-2xl font-black mb-2">
                   {isRtl ? 'مسؤول حماية البيانات (DPO)' : 'Data Protection Officer (DPO)'}
-                </h3>
+                </h2>
                 <p className="text-sm text-slate-300 max-w-xl leading-relaxed">
                   {isRtl
                     ? 'إذا كان لديك أي استفسار حول بياناتك الشخصية، أو ترغب في ممارسة حقوقك في التعديل أو الحذف، يمكنك التواصل مباشرة مع مكتب حماية البيانات لدينا:'

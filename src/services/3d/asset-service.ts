@@ -5,7 +5,14 @@
  */
 
 import { CaptureAsset, ThreeDAsset } from '../../types';
-import { db, auth, doc, setDoc } from '../../firebase';
+import { db, doc, setDoc } from '../../firebase';
+import {
+  dispatchTestApiModule,
+  isBrowserHttpRuntime,
+  isTestOrSsrRuntime,
+  postJsonWithAuth,
+  resolveAuthContext,
+} from '../shared/apiTransport';
 
 const captureAssetsRegistry = new Map<string, CaptureAsset[]>();
 const threeDAssetsRegistry = new Map<string, ThreeDAsset[]>();
@@ -29,78 +36,47 @@ export interface UploadSessionResponse {
  * Requests signed upload URLs exclusively from the backend control plane API.
  * Contains ZERO client-side signing credentials or algorithms.
  */
+const formatUploadSessionResponse = (
+  sessionId: string,
+  signedUploadUrls: any[],
+  files: UploadSessionRequest['files']
+): UploadSessionResponse => ({
+  sessionId,
+  signedUploadUrls: signedUploadUrls.map((s: any, idx: number) => ({
+    fileName: files[idx]?.name || `frame_${idx}.jpg`,
+    uploadUrl: s.uploadUrl,
+    storagePath: s.storagePath,
+  })),
+});
+
 export const createUploadSession = async (request: UploadSessionRequest): Promise<UploadSessionResponse> => {
-  const currentUid = auth?.currentUser?.uid || (process.env.NODE_ENV === 'test' ? 'test-owner-uid' : '');
-  let authToken = '';
-  if (auth?.currentUser) {
-    try {
-      authToken = await auth.currentUser.getIdToken();
-    } catch (e) {
-      console.debug('Failed to get ID token in asset-service:', e);
-    }
-  }
-  if (!authToken && process.env.NODE_ENV === 'test') {
-    authToken = currentUid;
-  }
+  const { uid, token } = await resolveAuthContext('test-owner-uid');
+  const payload = {
+    propertyId: request.propertyId,
+    files: request.files,
+    type: 'photos',
+  };
 
   // 1. Production browser: calls backend API
-  if (typeof fetch !== 'undefined' && typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-    const res = await fetch('/api/reconstruction?action=create-job', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({
-        propertyId: request.propertyId,
-        files: request.files,
-        type: 'photos',
-      }),
+  if (isBrowserHttpRuntime()) {
+    const data = await postJsonWithAuth<any>('/api/reconstruction?action=create-job', payload, {
+      token,
+      errorPrefix: 'UPLOAD_SESSION_FAILED',
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(`UPLOAD_SESSION_FAILED: ${err.error || res.statusText}`);
-    }
-    const data = await res.json();
-    return {
-      sessionId: data.sessionId,
-      signedUploadUrls: data.signedUploadUrls.map((s: any, idx: number) => ({
-        fileName: request.files[idx]?.name || `frame_${idx}.jpg`,
-        uploadUrl: s.uploadUrl,
-        storagePath: s.storagePath,
-      })),
-    };
+    return formatUploadSessionResponse(data.sessionId, data.signedUploadUrls, request.files);
   }
 
   // 2. SSR / Testing: delegates directly to serverless API handler
-  if (typeof window === 'undefined' || process.env.NODE_ENV === 'test') {
-    const apiModulePath = '../../../api/reconstruction';
-    const { default: handler } = await import(/* @vite-ignore */ apiModulePath);
-    let jsonRes: any = null;
-    const mockRes = {
-      status: () => ({ json: (d: any) => { jsonRes = d; } }),
-      json: (d: any) => { jsonRes = d; },
-    };
-    await handler({
+  if (isTestOrSsrRuntime()) {
+    const { data } = await dispatchTestApiModule<any>('../../../api/reconstruction', {
       method: 'POST',
       query: { action: 'create-job' },
-      headers: { authorization: `Bearer ${authToken}`, 'x-user-id': currentUid },
-      body: {
-        propertyId: request.propertyId,
-        files: request.files,
-        type: 'photos',
-      },
-    }, mockRes);
+      headers: { authorization: `Bearer ${token}`, 'x-user-id': uid },
+      body: payload,
+    });
 
-    if (jsonRes && jsonRes.signedUploadUrls) {
-      return {
-        sessionId: jsonRes.sessionId,
-        signedUploadUrls: jsonRes.signedUploadUrls.map((s: any, idx: number) => ({
-          fileName: request.files[idx]?.name || `frame_${idx}.jpg`,
-          uploadUrl: s.uploadUrl,
-          storagePath: s.storagePath,
-        })),
-      };
+    if (data && data.signedUploadUrls) {
+      return formatUploadSessionResponse(data.sessionId, data.signedUploadUrls, request.files);
     }
   }
 
@@ -115,6 +91,33 @@ export interface RecoverUploadSessionParams {
  * Authoritative upload session recovery:
  * Recovers signed upload URLs for an existing canonical job ID without creating a duplicate job.
  */
+const validateRecoveredSessionData = (
+  expectedJobId: string,
+  data: any
+): UploadSessionResponse => {
+  if (!data?.jobId || data.jobId !== expectedJobId) {
+    throw new Error(
+      `UPLOAD_SESSION_JOB_MISMATCH: Expected jobId ${expectedJobId} but received ${data?.jobId || 'none'}`
+    );
+  }
+  if (!Array.isArray(data.signedUploadUrls) || data.signedUploadUrls.length === 0) {
+    throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Server returned no signed upload destinations.');
+  }
+  for (const item of data.signedUploadUrls) {
+    const u = typeof item === 'string' ? item : item?.uploadUrl || item?.url;
+    if (!u || typeof u !== 'string') {
+      throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Invalid signed upload destination returned from server.');
+    }
+    if (!u.startsWith('https://') && !u.startsWith('http://') && !u.startsWith('mock://')) {
+      throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: Insecure or invalid upload destination protocol: ${u}`);
+    }
+  }
+  return {
+    sessionId: data.sessionId || `session_${expectedJobId}`,
+    signedUploadUrls: data.signedUploadUrls,
+  };
+};
+
 export const recoverUploadSession = async (
   params: RecoverUploadSessionParams
 ): Promise<UploadSessionResponse> => {
@@ -122,98 +125,32 @@ export const recoverUploadSession = async (
     throw new Error('INVALID_PARAMS: jobId is required to recover an upload session.');
   }
 
-  const currentUid = auth?.currentUser?.uid || (process.env.NODE_ENV === 'test' ? 'test-owner-uid' : '');
-  let authToken = '';
-  if (auth?.currentUser) {
-    try {
-      authToken = await auth.currentUser.getIdToken();
-    } catch (e) {
-      console.debug('Failed to get ID token in recoverUploadSession:', e);
-    }
-  }
-  if (!authToken && process.env.NODE_ENV === 'test') {
-    authToken = currentUid;
-  }
+  const { uid, token } = await resolveAuthContext('test-owner-uid');
 
   // 1. Production browser: calls backend create-upload-session recovery endpoint
-  if (typeof fetch !== 'undefined' && typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-    const res = await fetch('/api/reconstruction?action=create-upload-session', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({ jobId: params.jobId }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: ${err.error || res.statusText}`);
-    }
-    const data = await res.json();
-    if (!data.jobId || data.jobId !== params.jobId) {
-      throw new Error(`UPLOAD_SESSION_JOB_MISMATCH: Expected jobId ${params.jobId} but received ${data.jobId || 'none'}`);
-    }
-    if (!Array.isArray(data.signedUploadUrls) || data.signedUploadUrls.length === 0) {
-      throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Server returned no signed upload destinations.');
-    }
-    for (const item of data.signedUploadUrls) {
-      const u = typeof item === 'string' ? item : item?.uploadUrl || item?.url;
-      if (!u || typeof u !== 'string') {
-        throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Invalid signed upload destination returned from server.');
-      }
-      if (!u.startsWith('https://') && !u.startsWith('http://') && !u.startsWith('mock://')) {
-        throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: Insecure or invalid upload destination protocol: ${u}`);
-      }
-    }
-    return {
-      sessionId: data.sessionId || `session_${params.jobId}`,
-      signedUploadUrls: data.signedUploadUrls,
-    };
+  if (isBrowserHttpRuntime()) {
+    const data = await postJsonWithAuth<any>(
+      '/api/reconstruction?action=create-upload-session',
+      { jobId: params.jobId },
+      { token, errorPrefix: 'UPLOAD_SESSION_RECOVERY_FAILED' }
+    );
+    return validateRecoveredSessionData(params.jobId, data);
   }
 
   // 2. SSR / Testing: delegates directly to serverless API handler
-  if (typeof window === 'undefined' || process.env.NODE_ENV === 'test') {
-    const apiModulePath = '../../../api/reconstruction';
-    const { default: handler } = await import(/* @vite-ignore */ apiModulePath);
-    let jsonRes: any = null;
-    let statusCode = 200;
-    const mockRes = {
-      status: (code: number) => {
-        statusCode = code;
-        return { json: (d: any) => { jsonRes = d; } };
-      },
-      json: (d: any) => { jsonRes = d; },
-    };
-    await handler({
+  if (isTestOrSsrRuntime()) {
+    const { statusCode, data } = await dispatchTestApiModule<any>('../../../api/reconstruction', {
       method: 'POST',
       query: { action: 'create-upload-session' },
-      headers: { authorization: `Bearer ${authToken}`, 'x-user-id': currentUid },
+      headers: { authorization: `Bearer ${token}`, 'x-user-id': uid },
       body: { jobId: params.jobId },
-    }, mockRes);
+    });
 
-    if (statusCode >= 400 || !jsonRes || !jsonRes.signedUploadUrls) {
-      throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: ${jsonRes?.error || 'Failed to recover upload session'}`);
-    }
-    if (!jsonRes.jobId || jsonRes.jobId !== params.jobId) {
-      throw new Error(`UPLOAD_SESSION_JOB_MISMATCH: Expected jobId ${params.jobId} but received ${jsonRes.jobId || 'none'}`);
-    }
-    if (!Array.isArray(jsonRes.signedUploadUrls) || jsonRes.signedUploadUrls.length === 0) {
-      throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Server returned no signed upload destinations.');
-    }
-    for (const item of jsonRes.signedUploadUrls) {
-      const u = typeof item === 'string' ? item : item?.uploadUrl || item?.url;
-      if (!u || typeof u !== 'string') {
-        throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Invalid signed upload destination returned from server.');
-      }
-      if (!u.startsWith('https://') && !u.startsWith('http://') && !u.startsWith('mock://')) {
-        throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: Insecure or invalid upload destination protocol: ${u}`);
-      }
+    if (statusCode >= 400 || !data || !data.signedUploadUrls) {
+      throw new Error(`UPLOAD_SESSION_RECOVERY_FAILED: ${data?.error || 'Failed to recover upload session'}`);
     }
 
-    return {
-      sessionId: jsonRes.sessionId || `session_${params.jobId}`,
-      signedUploadUrls: jsonRes.signedUploadUrls,
-    };
+    return validateRecoveredSessionData(params.jobId, data);
   }
 
   throw new Error('UPLOAD_SESSION_RECOVERY_FAILED: Failed to obtain recovered signed upload URLs from control plane.');
@@ -298,8 +235,4 @@ export const registerThreeDAsset = async (asset: ThreeDAsset): Promise<void> => 
       }
     }
   }
-};
-
-export const getProperty3DAssets = (propertyId: string): ThreeDAsset[] => {
-  return threeDAssetsRegistry.get(propertyId) || [];
 };

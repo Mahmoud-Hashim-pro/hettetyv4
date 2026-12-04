@@ -115,14 +115,6 @@ export interface Notification {
   read: boolean;
 }
 
-export interface UserProfile {
-  id: string;
-  name: string;
-  email: string;
-  phone: string;
-  preferences: string;
-}
-
 export interface Purchase {
   id: string;
   propertyId: string;

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { resolveFileUrls } from '../../api/_lib/fetchFile';
 import { Message } from '../../api/_lib/types';
+import * as neonStorage from '../../api/_lib/storage';
 
 const BUCKET = 'test-project.firebasestorage.app';
 const good = `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o/properties%2Fuid%2Fbrochure.pdf?alt=media&token=t`;
@@ -270,6 +271,46 @@ describe('Tier 2 — Fetching a staged file for the AI', () => {
 
     await expect(resolveFileUrls(twoFilesMsg)).rejects.toThrow(/Aggregate attachment size exceeds/i);
     expect(cancelCalled).toBe(true);
+  });
+
+  it('resolves Neon /api/storage?action=file&path=... directly from Neon S3 while enforcing private prefix ownership', async () => {
+    const savedEndpoint = process.env.AWS_ENDPOINT_URL_S3;
+    const savedKey = process.env.AWS_ACCESS_KEY_ID;
+    const savedSecret = process.env.AWS_SECRET_ACCESS_KEY;
+    process.env.AWS_ENDPOINT_URL_S3 = 'https://storage.eu-central-1.neon.tech';
+    process.env.AWS_ACCESS_KEY_ID = 'test-key';
+    process.env.AWS_SECRET_ACCESS_KEY = 'test-secret';
+
+    try {
+      const pdfBytes = Buffer.from('%PDF-1.4 neon-s3-deed');
+      const getNeonSpy = vi.spyOn(neonStorage, 'getNeonObjectForFetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: { get: (h: string) => (h.toLowerCase() === 'content-length' ? String(pdfBytes.byteLength) : null) },
+        arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength),
+      });
+
+      const callerUid = 'user-alice-123';
+      const bobNeonDoc = '/api/storage?action=file&path=user_documents%2Fuser-bob-999%2Fpassport.pdf';
+      await expect(resolveFileUrls(msg(bobNeonDoc), callerUid)).rejects.toThrow(
+        /Unauthorized.*another user's private documents/i
+      );
+      expect(getNeonSpy).not.toHaveBeenCalled();
+
+      const aliceNeonDoc = `/api/storage?action=file&path=user_documents%2F${callerUid}%2Fdeed.pdf`;
+      const resolved = await resolveFileUrls(msg(aliceNeonDoc), callerUid);
+      expect(getNeonSpy).toHaveBeenCalledWith(`user_documents/${callerUid}/deed.pdf`);
+      const part = resolved[0].parts[1] as any;
+      expect(part.inlineData.mimeType).toBe('application/pdf');
+      expect(Buffer.from(part.inlineData.data, 'base64').toString()).toBe('%PDF-1.4 neon-s3-deed');
+    } finally {
+      if (savedEndpoint === undefined) delete process.env.AWS_ENDPOINT_URL_S3;
+      else process.env.AWS_ENDPOINT_URL_S3 = savedEndpoint;
+      if (savedKey === undefined) delete process.env.AWS_ACCESS_KEY_ID;
+      else process.env.AWS_ACCESS_KEY_ID = savedKey;
+      if (savedSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+      else process.env.AWS_SECRET_ACCESS_KEY = savedSecret;
+    }
   });
 });
 

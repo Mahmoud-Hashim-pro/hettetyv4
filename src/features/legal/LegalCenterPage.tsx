@@ -21,7 +21,6 @@ import {
   Info,
   Send,
 } from 'lucide-react';
-import imageCompression from 'browser-image-compression';
 import {
   auth,
   db,
@@ -35,7 +34,6 @@ import {
   deleteDoc,
   doc,
   ref,
-  uploadBytes,
   getDownloadURL,
   deleteObject,
   handleFirestoreError,
@@ -43,6 +41,13 @@ import {
 } from '../../firebase';
 import { UserDocument, DocReviewStatus } from '../../types';
 import { docReviewInfo, storagePathFromUrl } from '../../shared/utils/propertyFormatters';
+import {
+  buildStorageObjectPath,
+  compressImageSafe,
+  isMissingStorageBucket,
+  storeDocumentWithFallback,
+  uploadBlobToObjectStorage,
+} from '../../services/storage/mediaUploadService';
 import { BrandButton } from '../../shared/ui/BrandButton';
 import { BrandLogo } from '../../components/BrandLogo';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -61,8 +66,7 @@ const ALLOWED_MIME_TYPES = [
   'image/jpeg',
   'image/png',
   'image/jpg',
-  'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/webp',
 ];
 
 export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
@@ -77,6 +81,8 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [error, setError] = useState<string | null>(null);
   const [viewingDoc, setViewingDoc] = useState<UserDocument | null>(null);
+  const [resolvedDocUrl, setResolvedDocUrl] = useState<string | null>(null);
+  const [resolvingDocUrl, setResolvingDocUrl] = useState(false);
   const [busyDocId, setBusyDocId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -84,6 +90,53 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
     Boolean(viewingDoc),
     () => setViewingDoc(null)
   );
+
+  useEffect(() => {
+    if (!viewingDoc) {
+      setResolvedDocUrl(null);
+      setResolvingDocUrl(false);
+      return;
+    }
+
+    const rawContent = viewingDoc.content || '';
+    if (rawContent.startsWith('data:')) {
+      setResolvedDocUrl(rawContent);
+      setResolvingDocUrl(false);
+      return;
+    }
+
+    const path = viewingDoc.storagePath || storagePathFromUrl(rawContent);
+    if (!path) {
+      setResolvedDocUrl(rawContent || null);
+      setResolvingDocUrl(false);
+      return;
+    }
+
+    let active = true;
+    setResolvingDocUrl(true);
+    setResolvedDocUrl(null);
+
+    getDownloadURL(ref(storage, path))
+      .then((freshUrl) => {
+        if (active) {
+          setResolvedDocUrl(freshUrl || rawContent || null);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setResolvedDocUrl(rawContent || null);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setResolvingDocUrl(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [viewingDoc]);
 
   useEffect(() => {
     if (!auth.currentUser) {
@@ -151,8 +204,8 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
     if (!ALLOWED_MIME_TYPES.includes(file.type)) {
       setError(
         isRtl
-          ? 'نوع الملف غير مدعوم. يرجى رفع ملفات PDF أو صور أو مستندات.'
-          : 'Unsupported file type. Please upload PDF, images, or documents.'
+          ? 'نوع الملف غير مدعوم. يرجى رفع ملفات PDF أو صور (JPG, PNG, WEBP).'
+          : 'Unsupported file type. Please upload PDF or image files (JPG, PNG, WEBP).'
       );
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
@@ -162,52 +215,39 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
     const newDocName = file.name;
 
     try {
-      let fileToUpload = file;
-      if (file.type.includes('image')) {
-        try {
-          const options = {
+      const uploadCandidate = file.type.startsWith('image/')
+        ? await compressImageSafe(file, {
             maxSizeMB: 1,
             maxWidthOrHeight: 1920,
             useWebWorker: true,
-          };
-          fileToUpload = await imageCompression(file, options);
-        } catch (compressionError) {
-          console.warn(
-            'Image compression failed, uploading original:',
-            compressionError
-          );
-        }
-      }
+          })
+        : file;
 
-      const storagePath = `user_documents/${auth.currentUser.uid}/${Date.now()}_${fileToUpload.name}`;
+      const storagePrefix = `user_documents/${auth.currentUser.uid}`;
+      const candidateStoragePath = buildStorageObjectPath(
+        storagePrefix,
+        uploadCandidate.name || file.name
+      );
+
       let downloadUrl = '';
+      let savedStoragePath: string | undefined;
       try {
-        const fileRef = ref(storage, storagePath);
-        const uploadResult = await uploadBytes(fileRef, fileToUpload);
-        downloadUrl = await getDownloadURL(uploadResult.ref);
-      } catch (storageErr: any) {
-        if (fileToUpload.type.startsWith('image/')) {
-          const compact = await imageCompression(fileToUpload, {
+        downloadUrl = await uploadBlobToObjectStorage(candidateStoragePath, uploadCandidate);
+        savedStoragePath = candidateStoragePath;
+      } catch (storageErr) {
+        if (!isMissingStorageBucket(storageErr)) {
+          throw storageErr;
+        }
+        downloadUrl = await storeDocumentWithFallback({
+          file: uploadCandidate,
+          storagePrefix,
+          skipStorage: true,
+          inlineCompression: {
             maxSizeMB: 0.2,
             maxWidthOrHeight: 1200,
             useWebWorker: true,
-          });
-          downloadUrl = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => reject(reader.error || new Error('Failed to read image'));
-            reader.readAsDataURL(compact);
-          });
-        } else if (fileToUpload.size <= 1_200_000) {
-          downloadUrl = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => reject(reader.error || new Error('Failed to read document'));
-            reader.readAsDataURL(fileToUpload);
-          });
-        } else {
-          throw storageErr;
-        }
+          },
+        });
       }
 
       // Uploading a file is not verifying it. The document starts unreviewed and
@@ -222,10 +262,10 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
             : 'Document',
         reviewStatus: 'Uploaded' as DocReviewStatus,
         uploadDate: new Date().toISOString().split('T')[0],
-        size: fileToUpload.size,
+        size: uploadCandidate.size,
         content: downloadUrl,
         ownerUid: auth.currentUser.uid,
-        storagePath,
+        ...(savedStoragePath ? { storagePath: savedStoragePath } : {}),
       };
 
       await addDoc(collection(db, 'user_documents'), newDocData);
@@ -365,7 +405,7 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
     {
       num: '01',
       icon: <CloudUpload size={17} className="text-accent-500" aria-hidden="true" />,
-      title: isRtl ? 'رفع المستند في خزنتك' : 'Upload to Your Vault',
+      title: isRtl ? 'رفع المستند في مساحتك' : 'Upload to Your Workspace',
       desc: isRtl
         ? 'تُحفظ نسختك فور الرفع بحالة مبدئية دون أي اعتماد تلقائي أو تحليل آلي.'
         : 'Files are stored in your account with no automatic sign-off or automated analysis.',
@@ -418,11 +458,11 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
           <div className="max-w-xl text-start">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-xs font-bold text-brand-100 mb-3 backdrop-blur-sm">
               <Lock size={13} className="text-accent-400" aria-hidden="true" />
-              <span>{isRtl ? 'خزنة المستندات الشخصية' : 'Personal Document Vault'}</span>
+              <span>{isRtl ? 'مساحة المستندات الشخصية' : 'Personal Document Workspace'}</span>
             </div>
-            <h2 className="text-2xl sm:text-3xl font-heading font-black text-white tracking-tight">
+            <h1 className="text-2xl sm:text-3xl font-heading font-black text-white tracking-tight">
               {t.legal_title}
-            </h2>
+            </h1>
             <p className="text-brand-100/90 text-sm sm:text-base mt-1.5 leading-relaxed">
               {isRtl
                 ? 'إدارة المستندات القانونية الخاصة بك بأمان.'
@@ -456,7 +496,7 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
               ref={fileInputRef}
               onChange={handleFileChange}
               className="hidden"
-              accept=".pdf,.jpg,.jpeg,.png,.doc,.docx"
+              accept=".pdf,.jpg,.jpeg,.png,.webp"
             />
             <BrandButton
               variant="accent"
@@ -497,7 +537,7 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
-        {/* Main Vault Column */}
+        {/* Main Documents Column */}
         <div className="lg:col-span-2 space-y-6">
           {/* Interactive Drag-and-Drop Document Dropzone */}
           <div
@@ -549,8 +589,8 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   {isRtl
-                    ? 'PDF، JPG، PNG، DOC، DOCX • الحد الأقصى 5 ميجابايت • يتم ضغط الصور تلقائياً'
-                    : 'PDF, JPG, PNG, DOC, DOCX • Max 5MB • Images are compressed automatically'}
+                    ? 'PDF، JPG، PNG، WEBP • الحد الأقصى 5 ميجابايت • يتم ضغط الصور تلقائياً'
+                    : 'PDF, JPG, PNG, WEBP • Max 5MB • Images are compressed automatically'}
                 </p>
               </div>
               <button
@@ -628,9 +668,9 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
                                 {docItem.fileId}
                               </span>
                             )}
-                            <h4 className="font-extrabold text-slate-900 dark:text-white truncate text-sm sm:text-base">
+                            <h2 className="font-extrabold text-slate-900 dark:text-white truncate text-sm sm:text-base">
                               {docItem.name}
-                            </h4>
+                            </h2>
                           </div>
                           <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
                             <span className="font-bold uppercase tracking-wide">
@@ -751,14 +791,14 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
           >
             <div className="flex items-center justify-between gap-3 mb-5">
               <div className="text-start">
-                <h3 className="text-base sm:text-lg font-heading font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-heading font-black text-slate-900 dark:text-white flex items-center gap-2">
                   <Scale size={18} className="text-accent-500" aria-hidden="true" />
                   <span>
                     {isRtl
                       ? 'كيف تعمل مراجعة المستندات بشفافية'
                       : 'How Transparent Document Review Works'}
                   </span>
-                </h3>
+                </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   {isRtl
                     ? 'ما يراجعه فريق حتتي مقابل ما يتطلب التحقق الحكومي الرسمي.'
@@ -801,10 +841,10 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
             >
               <Shield size={84} />
             </div>
-            <h3 className="font-heading font-black text-base mb-5 flex items-center gap-2 relative z-10">
+            <h2 className="font-heading font-black text-base mb-5 flex items-center gap-2 relative z-10">
               <ShieldCheck className="text-accent-400" size={20} aria-hidden="true" />
               <span>{t.legal_status}</span>
-            </h3>
+            </h2>
             <div className="space-y-1 relative z-10">
               {(
                 [
@@ -850,10 +890,10 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
 
           {/* Honest Privacy & Link Scope Card */}
           <div className="bg-brand-50 dark:bg-brand-950/40 border border-brand-100 dark:border-brand-900/60 p-6 rounded-2xl text-start">
-            <h3 className="font-extrabold text-brand-900 dark:text-brand-200 mb-2.5 text-sm flex items-center gap-2">
+            <h2 className="font-extrabold text-brand-900 dark:text-brand-200 mb-2.5 text-sm flex items-center gap-2">
               <Lock size={16} className="text-accent-500 shrink-0" aria-hidden="true" />
               <span>{t.legal_privacy_title}</span>
-            </h3>
+            </h2>
             <p className="text-xs text-brand-700 dark:text-brand-300/90 leading-relaxed">
               {t.legal_privacy}
             </p>
@@ -861,9 +901,9 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
 
           {/* Quick Tips Card */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 rounded-2xl text-start">
-            <h4 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
+            <h2 className="text-xs font-black uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-3">
               {isRtl ? 'إرشادات لملفات أوضح' : 'Tips for Faster Reading'}
-            </h4>
+            </h2>
             <ul className="space-y-2.5 text-xs text-slate-600 dark:text-slate-400">
               <li className="flex items-start gap-2">
                 <CheckCircle2
@@ -914,12 +954,12 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
                   <FileText size={20} aria-hidden="true" />
                 </div>
                 <div className="min-w-0 text-start">
-                  <h3
+                  <h2
                     id="legal-doc-modal-title"
                     className="font-extrabold text-slate-900 dark:text-white truncate text-sm sm:text-base"
                   >
                     {viewingDoc.name}
-                  </h3>
+                  </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {viewingDoc.fileId} • {viewingDoc.type}
                   </p>
@@ -934,9 +974,9 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {viewingDoc.content && /^https?:\/\//i.test(viewingDoc.content) && (
+                {resolvedDocUrl && /^https?:\/\//i.test(resolvedDocUrl) && (
                   <a
-                    href={viewingDoc.content}
+                    href={resolvedDocUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300 hover:bg-brand-600 hover:text-white text-xs font-bold transition-colors"
@@ -959,25 +999,42 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
             </div>
 
             <div className="flex-1 bg-slate-100 dark:bg-slate-950 p-5 sm:p-8 flex items-center justify-center overflow-y-auto">
-              {viewingDoc.type === 'Image' ||
-              /\.(jpg|jpeg|png)$/i.test(viewingDoc.name) ? (
+              {resolvingDocUrl ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex flex-col items-center justify-center gap-3 py-16 text-slate-600 dark:text-slate-300"
+                >
+                  <Loader2 className="w-8 h-8 animate-spin text-brand-600 dark:text-accent-400" aria-hidden="true" />
+                  <p className="text-sm font-semibold">
+                    {isRtl ? 'جاري تجهيز رابط العرض...' : 'Preparing document link...'}
+                  </p>
+                </div>
+              ) : viewingDoc.type === 'Image' ||
+              /\.(jpg|jpeg|png|webp)$/i.test(viewingDoc.name) ? (
                 <div className="max-w-full max-h-full flex flex-col items-center justify-center">
                   <div className="bg-white dark:bg-slate-900 p-2 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center overflow-hidden">
-                    <img
-                      src={viewingDoc.content || ''}
-                      alt={viewingDoc.name}
-                      className="max-w-full max-h-[60vh] object-contain rounded-xl"
-                      referrerPolicy="no-referrer"
-                    />
+                    {resolvedDocUrl ? (
+                      <img
+                        src={resolvedDocUrl}
+                        alt={viewingDoc.name}
+                        className="max-w-full max-h-[60vh] object-contain rounded-xl"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <p className="p-6 text-sm text-slate-600 dark:text-slate-400">
+                        {isRtl ? 'تعذّر تحميل معاينة الصورة.' : 'Unable to load image preview.'}
+                      </p>
+                    )}
                   </div>
                   <p className="text-sm font-semibold mt-4 text-slate-600 dark:text-slate-400">
                     {viewingDoc.name}
                   </p>
                 </div>
-              ) : viewingDoc.type === 'PDF' && viewingDoc.content ? (
+              ) : viewingDoc.type === 'PDF' && resolvedDocUrl ? (
                 <div className="w-full h-full min-h-[540px] bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-800 overflow-hidden">
                   <iframe
-                    src={viewingDoc.content}
+                    src={resolvedDocUrl}
                     title={viewingDoc.name}
                     className="w-full h-full min-h-[540px] border-0"
                   />
@@ -1002,9 +1059,9 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
                         </p>
                       </div>
                     </div>
-                    <h4 className="text-xl font-bold text-slate-900 dark:text-white mb-1.5">
+                    <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-1.5">
                       {viewingDoc.name.replace(/\.[^/.]+$/, '')}
-                    </h4>
+                    </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       {isRtl ? 'تاريخ الرفع:' : 'Upload Date:'}{' '}
                       {viewingDoc.uploadDate}
@@ -1015,12 +1072,12 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
                     <p className="font-bold text-slate-900 dark:text-white">
                       {isRtl ? 'محتوى المستند:' : 'Document Content:'}
                     </p>
-                    {viewingDoc.content &&
-                    viewingDoc.content.startsWith('data:text') ? (
+                    {resolvedDocUrl &&
+                    resolvedDocUrl.startsWith('data:text') ? (
                       <div className="p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl whitespace-pre-wrap font-mono text-xs overflow-auto max-h-64">
                         {(() => {
                           try {
-                            return atob(viewingDoc.content.split(',')[1] || '');
+                            return atob(resolvedDocUrl.split(',')[1] || '');
                           } catch {
                             return isRtl
                               ? 'تعذر عرض محتوى المستند.'

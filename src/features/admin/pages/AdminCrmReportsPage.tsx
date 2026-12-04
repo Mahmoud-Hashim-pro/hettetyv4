@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { AgentCrmDashboard } from '../../../components/crm/AgentCrmDashboard';
 import { scheduleViewing, updateLeadStatus } from '../../../services/crm/agent-crm-service';
+import { downloadCsv } from '../../../shared/utils/propertyFormatters';
 import {
   AdminAlertSubscription,
   AdminContactMessage,
@@ -187,24 +188,14 @@ export const AdminCrmReportsPage: React.FC<AdminCrmReportsPageProps> = ({
   };
 
   const exportSubscribersCsv = () => {
-    const rows = [
-      ['Email', 'Query', 'Location', 'Type', 'Created At'],
-      ...alertSubscriptions.map((s) => [
-        s.email,
-        s.query || '',
-        s.location || '',
-        s.propertyType || '',
-        s.createdAt || '',
-      ]),
-    ];
-    const csv = '\uFEFF' + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `hettety-alert-subscribers-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const rows = alertSubscriptions.map((s) => ({
+      Email: s.email,
+      Query: s.query || '',
+      Location: s.location || '',
+      Type: s.propertyType || '',
+      'Created At': s.createdAt || '',
+    }));
+    downloadCsv(`hettety-alert-subscribers-${new Date().toISOString().slice(0, 10)}.csv`, rows);
   };
 
   return (

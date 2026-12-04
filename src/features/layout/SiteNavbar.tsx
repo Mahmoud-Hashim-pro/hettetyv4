@@ -120,7 +120,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('home')}
-                aria-label="HETTETY Home"
+                aria-label={isRtl ? 'الصفحة الرئيسية حتتي' : 'HETTETY Home'}
                 className="cursor-pointer transform hover:scale-[1.03] active:scale-[0.98] transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-brand-500 rounded-xl p-1"
               >
                 <BrandLogo
@@ -128,6 +128,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                   color="currentColor"
                   isDark={isDarkMode}
                   isRtl={isRtl}
+                  decorative
                   className="h-10 sm:h-11 xl:h-12 w-auto text-[#1b2c4d] dark:text-white transition-colors"
                 />
               </button>
@@ -179,7 +180,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                   <button
                     type="button"
                     onClick={onToggleDarkMode}
-                    aria-label="Toggle Theme"
+                    aria-label={isRtl ? 'تبديل المظهر' : 'Toggle Theme'}
                     className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-all flex items-center justify-center cursor-pointer border border-slate-200/80 dark:border-slate-800 hover:border-brand-300 dark:hover:border-slate-600 shadow-xs active:scale-90 focus:outline-none focus:ring-2 focus:ring-brand-500"
                   >
                     <span className="transform transition-transform duration-300 hover:rotate-12">
@@ -236,9 +237,9 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                       >
                         <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <h3 className="font-black text-[#1b2c4d] dark:text-white text-xs uppercase tracking-wider">
+                            <h2 className="font-black text-[#1b2c4d] dark:text-white text-xs uppercase tracking-wider">
                               {isRtl ? 'الإشعارات' : 'Notifications'}
-                            </h3>
+                            </h2>
                             <span className="text-[10px] bg-brand-100 dark:bg-brand-900/60 text-brand-700 dark:text-brand-300 px-2.5 py-0.5 rounded-full font-black">
                               {unreadCount} {isRtl ? 'جديد' : 'NEW'}
                             </span>
@@ -257,12 +258,12 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
 
                         <div className="max-h-[26rem] overflow-y-auto custom-scrollbar">
                           {notifications.length === 0 ? (
-                            <div className="p-12 text-center text-slate-400">
+                            <div className="p-12 text-center text-slate-500 dark:text-slate-400">
                               <Bell
-                                className="w-10 h-10 mx-auto mb-3 opacity-20"
+                                className="w-10 h-10 mx-auto mb-3 opacity-30"
                                 aria-hidden="true"
                               />
-                              <p className="text-xs font-bold opacity-75">
+                              <p className="text-xs font-bold">
                                 {isRtl ? 'لا توجد إشعارات حالياً' : 'Inbox is empty'}
                               </p>
                             </div>
@@ -284,13 +285,13 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                                     />
                                   )}
                                   <div className="min-w-0 flex-1">
-                                    <h4 className="font-black text-[#1b2c4d] dark:text-white text-sm mb-1">
+                                    <h3 className="font-black text-[#1b2c4d] dark:text-white text-sm mb-1">
                                       {notif.title}
-                                    </h4>
+                                    </h3>
                                     <p className="text-slate-600 dark:text-slate-400 text-xs sm:text-sm leading-relaxed mb-2">
                                       {notif.message}
                                     </p>
-                                    <span className="text-[10px] text-slate-400 dark:text-slate-500 font-bold">
+                                    <span className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">
                                       {new Date(notif.date).toLocaleDateString(
                                         isRtl ? 'ar-EG' : 'en-US'
                                       )}
@@ -318,15 +319,15 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                         aria-expanded={showProfileMenu}
                         className="flex items-center gap-1.5 sm:gap-2 ps-1.5 pe-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-900 hover:bg-slate-200/80 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500 shrink-0"
                       >
-                        <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#1b2c4d] to-brand-500 text-white flex items-center justify-center font-black text-xs sm:text-sm uppercase shrink-0 shadow-xs">
+                        <span className="w-8 h-8 rounded-full bg-gradient-to-br from-[#1b2c4d] to-brand-500 text-white flex items-center justify-center font-black text-xs sm:text-sm uppercase shrink-0 shadow-xs">
                           {(userName || userEmail || 'U').charAt(0)}
-                        </div>
+                        </span>
                         <span className="hidden 2xl:inline-block text-xs sm:text-sm font-bold text-[#1b2c4d] dark:text-white max-w-[7.5rem] truncate shrink-0">
                           {userName || userEmail.split('@')[0]}
                         </span>
                         <ChevronRight
                           size={14}
-                          className={`text-slate-400 transition-transform shrink-0 hidden sm:block ${
+                          className={`text-slate-500 dark:text-slate-400 transition-transform shrink-0 hidden sm:block ${
                             showProfileMenu ? '-rotate-90' : 'rotate-90'
                           }`}
                           aria-hidden="true"
@@ -503,7 +504,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
               <button
                 type="button"
                 onClick={() => handleMobileNav('home')}
-                aria-label="HETTETY Home"
+                aria-label={isRtl ? 'الصفحة الرئيسية حتتي' : 'HETTETY Home'}
                 className="cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500 rounded-xl"
               >
                 <BrandLogo
@@ -511,6 +512,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
                   color="currentColor"
                   isDark={isDarkMode}
                   isRtl={isRtl}
+                  decorative
                   className="h-10 w-auto text-[#1b2c4d] dark:text-white"
                 />
               </button>
@@ -645,7 +647,7 @@ export const SiteNavbar: React.FC<SiteNavbarProps> = ({
               <button
                 type="button"
                 onClick={onToggleDarkMode}
-                aria-label="Toggle Theme"
+                aria-label={isRtl ? 'تبديل المظهر' : 'Toggle Theme'}
                 className="w-16 min-h-[48px] flex items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-900 text-[#1b2c4d] dark:text-white border border-slate-200 dark:border-slate-800 active:scale-95 transition-transform cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500"
               >
                 {isDarkMode ? (

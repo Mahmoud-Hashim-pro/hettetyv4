@@ -9,6 +9,7 @@ export interface BrandLogoProps {
   isRtl?: boolean;
   showTagline?: boolean;
   size?: 'sm' | 'md' | 'lg' | string;
+  decorative?: boolean;
 }
 
 /**
@@ -22,7 +23,9 @@ export const BrandMonogram: React.FC<{
   color?: string;
   isWhite?: boolean;
   size?: number | string;
-}> = ({ className = 'h-10 w-auto', color, isWhite = false, size }) => {
+  decorative?: boolean;
+  ariaLabel?: string;
+}> = ({ className = 'h-10 w-auto', color, isWhite = false, size, decorative = false, ariaLabel }) => {
   const navyColor = isWhite ? '#FFFFFF' : (color && color !== 'currentColor' ? color : 'currentColor');
   const orangeColor = '#FF5722';
   const inlineStyle = size ? { width: size, height: size } : undefined;
@@ -37,7 +40,9 @@ export const BrandMonogram: React.FC<{
       initial={{ opacity: 0.95 }}
       whileHover={{ scale: 1.05 }}
       transition={{ type: 'spring', stiffness: 400, damping: 25 }}
-      aria-label="HETTETY Monogram"
+      role={decorative ? undefined : 'img'}
+      aria-label={decorative ? undefined : ariaLabel || 'HETTETY Monogram'}
+      aria-hidden={decorative ? 'true' : undefined}
     >
       <defs>
         <filter id="ht-shadow" x="-10%" y="-10%" width="120%" height="120%">
@@ -70,7 +75,8 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   isDark = false,
   isRtl = false,
   showTagline = true,
-  size
+  size,
+  decorative = false,
 }) => {
   const isWhite = color === 'white' || color === '#ffffff' || isDark;
   const navyTextColor = isWhite ? '#FFFFFF' : (color === 'currentColor' ? 'currentColor' : '#0A2042');
@@ -78,14 +84,26 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   const tagline = isRtl ? 'ابحث. ثق. امتلك.' : 'FIND. TRUST. OWN.';
 
   if (variant === 'mark') {
-    return <BrandMonogram className={className} color={color} isWhite={isWhite} size={size} />;
+    return (
+      <BrandMonogram
+        className={className}
+        color={color}
+        isWhite={isWhite}
+        size={size}
+        decorative={decorative}
+        ariaLabel={isRtl ? 'شعار حتتي' : 'HETTETY Monogram'}
+      />
+    );
   }
 
   if (variant === 'full') {
     // 1:1 Stacked Logo (for Splash Screen, About, etc.)
     return (
-      <div className={`flex flex-col items-center justify-center text-center select-none ${className}`}>
-        <BrandMonogram className="h-24 sm:h-28 w-auto mb-2" color={color} isWhite={isWhite} />
+      <div
+        aria-hidden={decorative ? 'true' : undefined}
+        className={`flex flex-col items-center justify-center text-center select-none ${className}`}
+      >
+        <BrandMonogram className="h-24 sm:h-28 w-auto mb-2" color={color} isWhite={isWhite} decorative={true} />
         <span
           className="text-2xl sm:text-3xl font-black tracking-[0.25em] font-sans block leading-tight transition-colors duration-300"
           style={{ color: navyTextColor }}
@@ -106,8 +124,11 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
 
   // Default: Horizontal Variant (Monogram + Wordmark inline)
   return (
-    <div className={`flex items-center gap-2.5 sm:gap-3 select-none ${className}`}>
-      <BrandMonogram className="h-10 sm:h-12 w-auto shrink-0" color={color} isWhite={isWhite} />
+    <div
+      aria-hidden={decorative ? 'true' : undefined}
+      className={`flex items-center gap-2.5 sm:gap-3 select-none ${className}`}
+    >
+      <BrandMonogram className="h-10 sm:h-12 w-auto shrink-0" color={color} isWhite={isWhite} decorative={true} />
       <div className="flex flex-col justify-center leading-none text-start">
         <span
           className="text-lg sm:text-xl font-black tracking-[0.2em] font-sans block leading-none transition-colors duration-300"

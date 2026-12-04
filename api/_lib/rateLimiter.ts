@@ -11,6 +11,7 @@
  */
 
 import { isNeonConfigured, checkNeonDistributedRateLimit } from './neon.js';
+import { createConnectedRedisClient } from './redisClient.js';
 
 interface RateLimitRecord {
   timestamps: number[];
@@ -36,7 +37,7 @@ function cleanupStale() {
   }
 }
 
-export interface RateLimitResult {
+interface RateLimitResult {
   allowed: boolean;
   remaining: number;
   retryAfterSeconds: number;
@@ -152,11 +153,7 @@ async function getRedisClient(): Promise<any> {
   if (!redisClientPromise) {
     redisClientPromise = (async () => {
       try {
-        const redisPkg = 're' + 'dis';
-        const redisModule = await import(/* @vite-ignore */ redisPkg);
-        const client = redisModule.createClient({ url });
-        await client.connect();
-        return client;
+        return await createConnectedRedisClient(url);
       } catch (err) {
         redisClientPromise = null;
         console.warn('[RateLimiter] Redis connection failed:', err);
@@ -170,7 +167,7 @@ async function getRedisClient(): Promise<any> {
   return redisClientPromise;
 }
 
-export interface DistributedRateLimitOptions {
+interface DistributedRateLimitOptions {
   ip: string;
   userId?: string;
   task?: string;

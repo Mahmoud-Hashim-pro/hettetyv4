@@ -18,6 +18,7 @@ import {
   TransactionRecord,
   UserAccountRecord,
 } from '../types';
+import { downloadCsv } from '../../../shared/utils/propertyFormatters';
 
 export interface AdminEscrowPageProps {
   isRtl: boolean;
@@ -113,50 +114,31 @@ export const AdminEscrowPage: React.FC<AdminEscrowPageProps> = ({
   }, [purchases, filter, search, properties, users]);
 
   const exportCsv = () => {
-    const rows: string[][] = [
-      ['Type', 'ID', 'Property', 'Buyer', 'Amount', 'Currency', 'Status', 'Escrow Reference', 'Date'],
+    const rows: Record<string, any>[] = [
+      ...transactions.map((tx) => ({
+        Type: 'Escrow',
+        ID: tx.id,
+        Property: tx.propertyTitle,
+        Buyer: tx.buyerName,
+        Amount: tx.agreedPrice,
+        Currency: tx.currency,
+        Status: tx.status,
+        'Escrow Reference': tx.escrowReference || '',
+        Date: tx.updatedAt || tx.createdAt,
+      })),
+      ...purchases.map((p) => ({
+        Type: 'Purchase',
+        ID: p.id,
+        Property: propTitle(p.propertyId),
+        Buyer: buyerEmail(p.userId, p.buyerEmail),
+        Amount: p.amount || '',
+        Currency: p.currency || 'EGP',
+        Status: p.status,
+        'Escrow Reference': '',
+        Date: p.purchaseDate || p.createdAt || '',
+      })),
     ];
-    for (const tx of transactions) {
-      rows.push([
-        'Escrow',
-        tx.id,
-        tx.propertyTitle,
-        tx.buyerName,
-        String(tx.agreedPrice),
-        tx.currency,
-        tx.status,
-        tx.escrowReference || '',
-        tx.updatedAt || tx.createdAt,
-      ]);
-    }
-    for (const p of purchases) {
-      rows.push([
-        'Purchase',
-        p.id,
-        propTitle(p.propertyId),
-        buyerEmail(p.userId, p.buyerEmail),
-        String(p.amount || ''),
-        p.currency || 'EGP',
-        p.status,
-        '',
-        p.purchaseDate || p.createdAt || '',
-      ]);
-    }
-    const csvContent =
-      '\uFEFF' +
-      rows
-        .map((r) => r.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))
-        .join('\n');
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `hettety-escrow-deals-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    downloadCsv(`hettety-escrow-deals-${new Date().toISOString().slice(0, 10)}.csv`, rows);
   };
 
   const stepIndex = (st: TransactionRecord['status']) => {

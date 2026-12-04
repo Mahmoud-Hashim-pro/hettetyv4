@@ -57,9 +57,10 @@ export const MarketAnalyticsDashboard: React.FC<MarketAnalyticsDashboardProps> =
             <span>{isRtl ? 'إجمالي محفظة السوق النشطة' : 'Total Active Market Volume'}</span>
           </div>
           <div className="text-2xl font-black text-slate-900 dark:text-white mt-1">
-            {(report.totalActiveVolumeEGP / 1000000).toFixed(1)}M <span className="text-xs font-semibold text-slate-400">EGP</span>
+            {(report.totalActiveVolumeEGP / 1000000).toFixed(1)}{isRtl ? ' مليون ' : 'M '}
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">{isRtl ? 'ج.م' : 'EGP'}</span>
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             {report.totalProperties} {isRtl ? 'عقار معروض' : 'active listings'}
           </div>
         </div>
@@ -70,7 +71,8 @@ export const MarketAnalyticsDashboard: React.FC<MarketAnalyticsDashboardProps> =
             <span>{isRtl ? 'متوسط سعر المتر المربع' : 'Average Price per m²'}</span>
           </div>
           <div className="text-2xl font-black text-slate-900 dark:text-white mt-1">
-            {report.averagePricePerSqmAll.toLocaleString()} <span className="text-xs font-semibold text-slate-400">EGP/m²</span>
+            {report.averagePricePerSqmAll.toLocaleString()}{' '}
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">{isRtl ? 'ج.م/م²' : 'EGP/m²'}</span>
           </div>
           <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mt-1 flex items-center gap-0.5">
             <ArrowUpRight size={12} />
@@ -86,7 +88,7 @@ export const MarketAnalyticsDashboard: React.FC<MarketAnalyticsDashboardProps> =
           <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 mt-1">
             8.4%
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             {isRtl ? 'يصل إلى ١١.٢٪ في الساحل والمشروعات الفندقية' : 'Peaking at 11.2% in coastal & serviced apartments'}
           </div>
         </div>
@@ -118,7 +120,7 @@ export const MarketAnalyticsDashboard: React.FC<MarketAnalyticsDashboardProps> =
                     {isRtl ? row.locationAr : row.location}
                   </td>
                   <td className="py-3 px-4 font-mono font-semibold text-slate-800 dark:text-slate-200">
-                    {row.averagePricePerSqm.toLocaleString()} EGP
+                    {row.averagePricePerSqm.toLocaleString()} {isRtl ? 'ج.م' : 'EGP'}
                   </td>
                   <td className="py-3 px-4 text-emerald-600 dark:text-emerald-400 font-bold">
                     {row.averageRentalYieldPercent}%
@@ -131,7 +133,7 @@ export const MarketAnalyticsDashboard: React.FC<MarketAnalyticsDashboardProps> =
                           style={{ width: `${Math.min(100, Math.max(10, row.threeDTourAdoptionPercent))}%` }}
                         />
                       </div>
-                      <span className="text-[10px] text-slate-400">{row.threeDTourAdoptionPercent}%</span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">{row.threeDTourAdoptionPercent}%</span>
                     </div>
                   </td>
                   <td className="py-3 px-4">

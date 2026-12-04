@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
 CREATE INDEX IF NOT EXISTS idx_media_assets_property_id ON media_assets (property_id);
 CREATE INDEX IF NOT EXISTS idx_media_assets_owner_uid ON media_assets (owner_uid);
 CREATE INDEX IF NOT EXISTS idx_media_assets_asset_type ON media_assets (asset_type);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_storage_key ON media_assets (storage_key);
 
 -- ----------------------------------------------------------------------------
 -- 4. 3D Spatial Reconstruction Pipeline Control Plane
@@ -401,8 +402,8 @@ VALUES (
     "enable3DReconstructionPipeline": true,
     "enableAiAdvisor": true,
     "defaultCurrency": "EGP",
-    "storageProvider": "cloudflare_r2",
-    "maxUploadImagesPerProperty": 25,
+    "storageProvider": "neon_storage",
+    "maxUploadImagesPerProperty": 40,
     "seoSiteTitle": "HETTETY | حتتي — Luxury Real Estate & 3D Spatial Discovery in Egypt",
     "seoDefaultDescription": "Verified luxury properties, compounds, coastal residences, and interactive 3D digital twins across Egypt."
   }'::jsonb,

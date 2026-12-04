@@ -10,14 +10,15 @@
 
 import crypto from 'crypto';
 import type { TransactionRecord, PaymentMethod } from '../src/types.js';
-import { authenticateRequest } from './reconstruction.js';
+import { authenticateRequest } from './_lib/reconstructionAuth.js';
 import {
   isNeonConfigured,
   getNeonSql,
   ensureNeonSchema,
   writeAuditLog,
 } from './_lib/neon.js';
-import { verifyAuthHeader, getQueryParams, getJsonBody } from './_lib/auth.js';
+import { verifyAuthHeaderAsync, getQueryParams } from './_lib/auth.js';
+import { parseJsonBodyStrict } from './_lib/validation.js';
 
 export const mockTransactionsStore = new Map<string, TransactionRecord>();
 
@@ -28,7 +29,7 @@ async function authenticateTransactionRequest(req: any): Promise<{
   email?: string;
   role?: string;
 }> {
-  const neonAuth = verifyAuthHeader(req);
+  const neonAuth = await verifyAuthHeaderAsync(req);
   if (neonAuth) {
     return {
       uid: neonAuth.uid,
@@ -176,10 +177,136 @@ export default async function handler(req: any, res: any) {
   }
 
   try {
-    const auth = await authenticateTransactionRequest(req);
     const query = getQueryParams(req);
-    const body = getJsonBody(req);
+    const parsedBody = parseJsonBodyStrict(req);
+    if (!parsedBody.ok) {
+      return res.status(400).json({ error: parsedBody.error });
+    }
+    const body = parsedBody.data;
     const action = query.action || body.action;
+
+    // 4. Action: CONFIRM ESCROW (Admin / Bank Webhook Authoritative Confirmation)
+    // Handled before bearer authentication so signed payment webhooks without Bearer tokens can settle escrow.
+    if (action === 'confirm-escrow') {
+      const {
+        transactionId,
+        verifiedEscrowReference,
+        amount,
+        currency,
+        settlementStatus,
+      } = body;
+
+      if (!transactionId || !verifiedEscrowReference) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: transactionId and verifiedEscrowReference are required.' });
+      }
+
+      // Cryptographic webhook verification (HMAC SHA-256)
+      const webhookSig = (req.headers?.['x-webhook-signature'] || req.headers?.['x-escrow-signature'] || '') as string;
+      const webhookSecret = process.env.ESCROW_WEBHOOK_SECRET || process.env.PAYMENT_WEBHOOK_SECRET;
+      let isVerifiedWebhook = false;
+
+      if (webhookSig && webhookSecret) {
+        try {
+          const bodyPayload = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+          const expectedSig = crypto.createHmac('sha256', webhookSecret).update(bodyPayload).digest('hex');
+          if (webhookSig.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(webhookSig), Buffer.from(expectedSig))) {
+            isVerifiedWebhook = true;
+          }
+        } catch (_) {}
+      }
+
+      let auth: Awaited<ReturnType<typeof authenticateTransactionRequest>> | null = null;
+      if (!isVerifiedWebhook) {
+        auth = await authenticateTransactionRequest(req);
+      }
+
+      // Verification: Strictly authenticated admin or cryptographically authenticated payment webhook
+      // NEVER allow forgeable client-controlled headers like x-compliance-token: true
+      if (!auth?.isAdmin && !isVerifiedWebhook) {
+        return res.status(403).json({
+          error: 'FORBIDDEN: Only authorized compliance admin or cryptographically verified payment webhook can confirm escrow funding.',
+        });
+      }
+
+      const { tx } = await getDurableTransaction(transactionId);
+      if (!tx) {
+        return res.status(404).json({ error: `TRANSACTION_NOT_FOUND: Transaction ${transactionId} not found.` });
+      }
+
+      // If provider reports settlementStatus, validate it represents completed settlement
+      if (settlementStatus && !['SETTLED', 'PAID', 'HELD_IN_ESCROW'].includes(String(settlementStatus).toUpperCase())) {
+        return res.status(422).json({
+          error: `PAYMENT_NOT_SETTLED: Payment provider reports non-settled status '${settlementStatus}'. Escrow cannot be confirmed.`,
+        });
+      }
+
+      // Validate payment amount against transaction agreed deposit amount
+      if (amount !== undefined && Number(amount) !== tx.depositAmount) {
+        return res.status(422).json({
+          error: `AMOUNT_MISMATCH: Provided settlement amount (${amount}) does not match agreed transaction deposit amount (${tx.depositAmount}).`,
+        });
+      }
+
+      // Validate payment currency against transaction currency
+      if (currency && String(currency).toUpperCase() !== tx.currency.toUpperCase()) {
+        return res.status(422).json({
+          error: `CURRENCY_MISMATCH: Provided currency (${currency}) does not match agreed transaction currency (${tx.currency}).`,
+        });
+      }
+
+      // Idempotency: If already confirmed with matching verifiedEscrowReference, return idempotent success
+      if (tx.status === 'deposit_escrowed') {
+        if (tx.escrowReference === verifiedEscrowReference) {
+          return res.status(200).json({
+            success: true,
+            transaction: tx,
+            escrowReference: verifiedEscrowReference,
+            idempotent: true,
+            message: 'IDEMPOTENT_ALREADY_CONFIRMED: Transaction escrow was already authoritatively confirmed.',
+          });
+        }
+        return res.status(409).json({
+          error: `CONFLICT: Transaction ${transactionId} is already held in escrow under reference ${tx.escrowReference}.`,
+        });
+      }
+
+      if (tx.status !== 'deposit_pending' && tx.status !== 'offer_accepted') {
+        return res.status(409).json({ error: `INVALID_STATE_TRANSITION: Cannot confirm escrow from state ${tx.status}.` });
+      }
+
+      const now = new Date().toISOString();
+      const updatedTx: TransactionRecord = {
+        ...tx,
+        status: 'deposit_escrowed',
+        depositStatus: 'held_in_escrow',
+        escrowReference: verifiedEscrowReference,
+        updatedAt: now,
+      };
+
+      await persistDurableTransaction(updatedTx, false);
+
+      // Record immutable audit trail in Neon
+      await writeAuditLog({
+        actorId: auth?.isAdmin ? auth.uid : 'payment_gateway_webhook',
+        actorEmail: auth?.email || (auth?.isAdmin ? 'admin@hettety.com' : 'webhook@cbe-escrow.local'),
+        actorRole: auth?.isAdmin ? 'admin' : 'operations',
+        action: 'ESCROW_DEPOSIT_CONFIRMED',
+        resourceType: 'transaction',
+        resourceId: transactionId,
+        summary: `Escrow confirmed (${verifiedEscrowReference}) for ${tx.depositAmount} ${tx.currency}.`,
+        beforeState: { status: tx.status, depositStatus: tx.depositStatus },
+        afterState: { status: updatedTx.status, depositStatus: updatedTx.depositStatus, escrowReference: verifiedEscrowReference },
+      });
+
+      return res.status(200).json({
+        success: true,
+        transaction: updatedTx,
+        escrowReference: verifiedEscrowReference,
+        timestamp: now,
+      });
+    }
+
+    const auth = await authenticateTransactionRequest(req);
 
     // GET /api/transactions?list=1 or action=list-transactions
     if ((req.method === 'GET' && (query.list === '1' || query.list === 'true')) || action === 'list-transactions') {
@@ -222,7 +349,7 @@ export default async function handler(req: any, res: any) {
         idempotencyKey,
       } = body;
 
-      if (!propertyId || !agreedPrice || !buyer?.id || !seller?.id) {
+      if (!propertyId || agreedPrice === undefined || agreedPrice === null || !buyer?.id || !seller?.id) {
         return res.status(400).json({ error: 'INVALID_REQUEST: Missing required offer fields.' });
       }
 
@@ -235,15 +362,83 @@ export default async function handler(req: any, res: any) {
         return res.status(400).json({ error: 'INVALID_REQUEST: A seller cannot place an offer on their own property.' });
       }
 
-      if (typeof agreedPrice !== 'number' || agreedPrice <= 0) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: Agreed price must be a positive number.' });
+      if (typeof agreedPrice !== 'number' || !Number.isFinite(agreedPrice) || agreedPrice <= 0) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Agreed price must be a finite positive number.' });
+      }
+
+      if (process.env.NODE_ENV === 'production' && !isNeonConfigured()) {
+        return res.status(503).json({
+          error: 'DATABASE_PERSISTENCE_FAILED: Neon Postgres database unavailable in production.',
+        });
+      }
+
+      const cleanIdempotencyKey =
+        typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : '';
+
+      if (isNeonConfigured()) {
+        await ensureNeonSchema();
+        const sql = getNeonSql();
+
+        if (cleanIdempotencyKey) {
+          const dupRows = (await sql`
+            SELECT payload FROM transactions
+            WHERE payload->>'idempotencyKey' = ${cleanIdempotencyKey}
+            LIMIT 1
+          `) as Record<string, any>[];
+          if (dupRows[0]?.payload) {
+            const existing = dupRows[0].payload as TransactionRecord;
+            if (existing.buyerId === buyer.id && existing.propertyId === propertyId) {
+              return res.status(200).json({ success: true, transaction: existing, idempotent: true });
+            }
+            return res.status(409).json({
+              error: 'CONFLICT: Idempotency key already used for a different offer.',
+            });
+          }
+        }
+
+        const propRows = (await sql`
+          SELECT id, author_uid, listing_state, raw_payload
+          FROM properties
+          WHERE id = ${String(propertyId)}
+          LIMIT 1
+        `) as Record<string, any>[];
+        if (!propRows[0]) {
+          return res.status(404).json({ error: `PROPERTY_NOT_FOUND: Property ${propertyId} does not exist.` });
+        }
+        if (propRows[0].listing_state === 'Removed') {
+          return res.status(409).json({ error: 'CONFLICT: Cannot submit an offer on a removed property.' });
+        }
+        const expectedSellerId = propRows[0].author_uid || propRows[0].raw_payload?.authorId;
+        if (expectedSellerId && expectedSellerId !== seller.id && !auth.isAdmin) {
+          return res.status(400).json({
+            error: 'INVALID_REQUEST: Seller does not match the property listing owner.',
+          });
+        }
+
+        const sellerRows = (await sql`
+          SELECT id FROM users WHERE id = ${String(seller.id)} LIMIT 1
+        `) as Record<string, any>[];
+        if (!sellerRows[0]) {
+          return res.status(404).json({ error: `SELLER_NOT_FOUND: Seller account ${seller.id} does not exist.` });
+        }
+      } else if (cleanIdempotencyKey) {
+        for (const existing of mockTransactionsStore.values()) {
+          if (existing.idempotencyKey === cleanIdempotencyKey) {
+            if (existing.buyerId === buyer.id && existing.propertyId === propertyId) {
+              return res.status(200).json({ success: true, transaction: existing, idempotent: true });
+            }
+            return res.status(409).json({
+              error: 'CONFLICT: Idempotency key already used for a different offer.',
+            });
+          }
+        }
       }
 
       const safePercent = Math.min(25, Math.max(1, depositPercent || 5));
       const depositAmount = Math.round((agreedPrice * safePercent) / 100);
       const now = new Date().toISOString();
       const txId = `tx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      const safeIdempKey = idempotencyKey || `idemp_${txId}`;
+      const safeIdempKey = cleanIdempotencyKey || `idemp_${txId}`;
 
       const newTx: TransactionRecord = {
         id: txId,
@@ -349,120 +544,7 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // 4. Action: CONFIRM ESCROW (Admin / Bank Webhook Authoritative Confirmation)
-    if (action === 'confirm-escrow') {
-      const {
-        transactionId,
-        verifiedEscrowReference,
-        amount,
-        currency,
-        settlementStatus,
-      } = body;
-
-      if (!transactionId || !verifiedEscrowReference) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: transactionId and verifiedEscrowReference are required.' });
-      }
-
-      // Cryptographic webhook verification (HMAC SHA-256)
-      const webhookSig = (req.headers?.['x-webhook-signature'] || req.headers?.['x-escrow-signature'] || '') as string;
-      const webhookSecret = process.env.ESCROW_WEBHOOK_SECRET || process.env.PAYMENT_WEBHOOK_SECRET;
-      let isVerifiedWebhook = false;
-
-      if (webhookSig && webhookSecret) {
-        try {
-          const bodyPayload = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-          const expectedSig = crypto.createHmac('sha256', webhookSecret).update(bodyPayload).digest('hex');
-          if (webhookSig.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(webhookSig), Buffer.from(expectedSig))) {
-            isVerifiedWebhook = true;
-          }
-        } catch (_) {}
-      }
-
-      // Verification: Strictly authenticated admin or cryptographically authenticated payment webhook
-      // NEVER allow forgeable client-controlled headers like x-compliance-token: true
-      if (!auth.isAdmin && !isVerifiedWebhook) {
-        return res.status(403).json({
-          error: 'FORBIDDEN: Only authorized compliance admin or cryptographically verified payment webhook can confirm escrow funding.',
-        });
-      }
-
-      const { tx } = await getDurableTransaction(transactionId);
-      if (!tx) {
-        return res.status(404).json({ error: `TRANSACTION_NOT_FOUND: Transaction ${transactionId} not found.` });
-      }
-
-      // If provider reports settlementStatus, validate it represents completed settlement
-      if (settlementStatus && !['SETTLED', 'PAID', 'HELD_IN_ESCROW'].includes(String(settlementStatus).toUpperCase())) {
-        return res.status(422).json({
-          error: `PAYMENT_NOT_SETTLED: Payment provider reports non-settled status '${settlementStatus}'. Escrow cannot be confirmed.`,
-        });
-      }
-
-      // Validate payment amount against transaction agreed deposit amount
-      if (amount !== undefined && Number(amount) !== tx.depositAmount) {
-        return res.status(422).json({
-          error: `AMOUNT_MISMATCH: Provided settlement amount (${amount}) does not match agreed transaction deposit amount (${tx.depositAmount}).`,
-        });
-      }
-
-      // Validate payment currency against transaction currency
-      if (currency && String(currency).toUpperCase() !== tx.currency.toUpperCase()) {
-        return res.status(422).json({
-          error: `CURRENCY_MISMATCH: Provided currency (${currency}) does not match agreed transaction currency (${tx.currency}).`,
-        });
-      }
-
-      // Idempotency: If already confirmed with matching verifiedEscrowReference, return idempotent success
-      if (tx.status === 'deposit_escrowed') {
-        if (tx.escrowReference === verifiedEscrowReference) {
-          return res.status(200).json({
-            success: true,
-            transaction: tx,
-            escrowReference: verifiedEscrowReference,
-            idempotent: true,
-            message: 'IDEMPOTENT_ALREADY_CONFIRMED: Transaction escrow was already authoritatively confirmed.',
-          });
-        }
-        return res.status(409).json({
-          error: `CONFLICT: Transaction ${transactionId} is already held in escrow under reference ${tx.escrowReference}.`,
-        });
-      }
-
-      if (tx.status !== 'deposit_pending' && tx.status !== 'offer_accepted') {
-        return res.status(409).json({ error: `INVALID_STATE_TRANSITION: Cannot confirm escrow from state ${tx.status}.` });
-      }
-
-      const now = new Date().toISOString();
-      const updatedTx: TransactionRecord = {
-        ...tx,
-        status: 'deposit_escrowed',
-        depositStatus: 'held_in_escrow',
-        escrowReference: verifiedEscrowReference,
-        updatedAt: now,
-      };
-
-      await persistDurableTransaction(updatedTx, false);
-
-      // Record immutable audit trail in Neon
-      await writeAuditLog({
-        actorId: auth.isAdmin ? auth.uid : 'payment_gateway_webhook',
-        actorEmail: auth.email || (auth.isAdmin ? 'admin@hettety.com' : 'webhook@cbe-escrow.local'),
-        actorRole: auth.isAdmin ? 'admin' : 'operations',
-        action: 'ESCROW_DEPOSIT_CONFIRMED',
-        resourceType: 'transaction',
-        resourceId: transactionId,
-        summary: `Escrow confirmed (${verifiedEscrowReference}) for ${tx.depositAmount} ${tx.currency}.`,
-        beforeState: { status: tx.status, depositStatus: tx.depositStatus },
-        afterState: { status: updatedTx.status, depositStatus: updatedTx.depositStatus, escrowReference: verifiedEscrowReference },
-      });
-
-      return res.status(200).json({
-        success: true,
-        transaction: updatedTx,
-        escrowReference: verifiedEscrowReference,
-        timestamp: now,
-      });
-    }
+    // (confirm-escrow handled prior to standard Bearer gate to support signed webhooks)
 
     // 5. Action: CANCEL OFFER
     if (action === 'cancel-offer') {

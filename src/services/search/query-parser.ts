@@ -4,13 +4,9 @@
  */
 
 import { StructuredSearchFilters } from '../../types';
+import { normalizeNumerals as normalizeDigits } from '../../shared/utils/propertyFormatters';
 
-// Arabic to Eastern Arabic numerals conversion helper
-const normalizeNumerals = (str: string): string => {
-  return str
-    .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-    .toLowerCase();
-};
+const normalizeNumerals = (str: string): string => normalizeDigits(str).toLowerCase();
 
 export const parseNaturalLanguageQuery = (rawQuery: string): StructuredSearchFilters => {
   const query = normalizeNumerals(rawQuery.trim());

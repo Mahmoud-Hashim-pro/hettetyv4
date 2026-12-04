@@ -7,6 +7,36 @@ import { generateContentResilient, aiErrorMessage } from '../ai';
 import { storage, ref, uploadBytes, getDownloadURL, deleteObject, auth } from '../firebase';
 import { Property, ThreeDTourAsset, TourRoomWaypoint } from '../types';
 import { CaptureWizard } from '../features/reconstruction/CaptureWizard';
+import {
+  PAYMENT_OPTIONS,
+  PROPERTY_TYPES,
+  AMENITIES,
+  FINISHING_OPTIONS,
+} from '../core/domain/catalogs';
+import {
+  normalizeNumerals,
+  safeTourUrl,
+  storagePathFromUrl,
+} from '../shared/utils/propertyFormatters';
+import {
+  computeUploadDeadline,
+  withStorageTimeout,
+  fileToDataUrl,
+  buildStorageObjectPath,
+  uploadBlobToObjectStorage,
+  storeImageWithFallback,
+  storeDocumentWithFallback,
+  deleteUploadedMediaUrl,
+  getCurrentStorageUid,
+  DEFAULT_INLINE_IMAGE_COMPRESSION,
+} from '../services/storage/mediaUploadService';
+
+export { PAYMENT_OPTIONS, PROPERTY_TYPES, AMENITIES, FINISHING_OPTIONS };
+
+const createDraftPropertyId = (): string =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 /**
  * Fields whose change invalidates a previous review. Mirrors materialListingKeys()
@@ -42,62 +72,6 @@ export const normalizeField = (v: unknown): string => {
   return String(v);
 };
 
-// Canonical payment-method values (stored in English) with bilingual labels.
-export const PAYMENT_OPTIONS = [
-  { value: 'Cash', ar: 'كاش', en: 'Cash' },
-  { value: 'Installments', ar: 'تقسيط', en: 'Installments' },
-  { value: 'Bank Transfer', ar: 'تحويل بنكي', en: 'Bank Transfer' },
-  { value: 'Mortgage', ar: 'تمويل عقاري', en: 'Mortgage' },
-];
-
-export const PROPERTY_TYPES = [
-  { value: 'Apartment', ar: 'شقة', en: 'Apartment' },
-  { value: 'Villa', ar: 'فيلا', en: 'Villa' },
-  { value: 'Duplex', ar: 'دوبلكس', en: 'Duplex' },
-  { value: 'Penthouse', ar: 'بنتهاوس', en: 'Penthouse' },
-  { value: 'Studio', ar: 'استوديو', en: 'Studio' },
-  { value: 'Townhouse', ar: 'تاون هاوس', en: 'Townhouse' },
-  { value: 'Chalet', ar: 'شاليه', en: 'Chalet' },
-  { value: 'Office', ar: 'مكتب إداري', en: 'Office' },
-  { value: 'Retail', ar: 'محل تجاري', en: 'Retail' },
-  { value: 'Land', ar: 'أرض', en: 'Land' },
-];
-
-export const AMENITIES = [
-  { value: 'Clubhouse', ar: 'كلوب هاوس', en: 'Clubhouse' },
-  { value: 'Swimming Pools', ar: 'حمامات سباحة', en: 'Swimming Pools' },
-  { value: 'Gym', ar: 'جيم', en: 'Gym' },
-  { value: 'Lagoons', ar: 'لاجونز', en: 'Lagoons' },
-  { value: 'Landscape', ar: 'لاندسكيب', en: 'Landscape' },
-  { value: 'Security', ar: 'أمن 24 ساعة', en: '24/7 Security' },
-  { value: 'Underground Garage', ar: 'جراج تحت الأرض', en: 'Underground Garage' },
-  { value: 'EV Chargers', ar: 'شواحن سيارات كهربائية', en: 'EV Chargers' },
-  { value: 'Kids Area', ar: 'منطقة أطفال', en: 'Kids Area' },
-  { value: 'Commercial Area', ar: 'منطقة تجارية', en: 'Commercial Area' },
-  { value: 'Mosque', ar: 'مسجد', en: 'Mosque' },
-  { value: 'Hotel', ar: 'فندق', en: 'Hotel' },
-  { value: 'Jogging Track', ar: 'مسار جري', en: 'Jogging Track' },
-  { value: 'Cycling Track', ar: 'مسار دراجات', en: 'Cycling Track' },
-  { value: 'Sports Fields', ar: 'ملاعب رياضية', en: 'Sports Fields' },
-  { value: 'Medical Center', ar: 'مركز طبي', en: 'Medical Center' },
-];
-
-export const FINISHING_OPTIONS = [
-  { value: '', ar: 'غير محدد', en: 'Unspecified' },
-  { value: 'Not Finished', ar: 'على المحارة', en: 'Not Finished' },
-  { value: 'Semi Finished', ar: 'نص تشطيب', en: 'Semi Finished' },
-  { value: 'Finished', ar: 'تشطيب كامل', en: 'Finished' },
-  { value: 'Fully Finished', ar: 'سوبر لوكس', en: 'Super Lux' },
-];
-
-/** Reads a File as a data URL, promisified so errors stay inside the caller's try/catch. */
-const fileToDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => resolve(reader.result as string);
-  reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
-  reader.readAsDataURL(file);
-});
-
 /**
  * Uploads media to Neon Object Storage (via the storage adapter) and returns its public URL.
  * When S3 Object Storage isn't configured, we compress down to inline data URLs
@@ -105,26 +79,18 @@ const fileToDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
  */
 // When Object Storage isn't configured uploadBytes can take a moment to fail, so
 // an upload is raced against a deadline scaled to the file size.
-const STORAGE_PROBE_MS = 8000;                       // enough to learn storage is unavailable
-const STORAGE_MS_PER_MB = 20000;                     // ~0.4 Mbps floor, generous for 3G
-export const uploadDeadline = (bytes: number) =>
-  STORAGE_PROBE_MS + Math.ceil(bytes / (1024 * 1024)) * STORAGE_MS_PER_MB;
+export const uploadDeadline = computeUploadDeadline;
 
-const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
-  Promise.race([
-    promise,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('storage-timeout')), ms)),
-  ]);
+const withTimeout = withStorageTimeout;
 
 /** A timeout means a slow network, not missing object storage. */
 const isMissingBucket = (err: unknown) => (err as Error)?.message !== 'storage-timeout';
 
-const uploadToStorage = async (file: Blob, originalName: string) => {
-  const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80);
-  const uid = auth.currentUser?.uid || 'anonymous';
-  const storageRef = ref(storage, `properties/${uid}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName}`);
-  await withTimeout(uploadBytes(storageRef, file), uploadDeadline(file.size));
-  return getDownloadURL(storageRef);
+const uploadToStorage = async (file: Blob, originalName: string, subfolder?: 'legal' | 'ai') => {
+  const uid = getCurrentStorageUid();
+  const prefix = subfolder ? `properties/${uid}/${subfolder}` : `properties/${uid}`;
+  const storagePath = buildStorageObjectPath(prefix, originalName);
+  return uploadBlobToObjectStorage(storagePath, file, uploadDeadline(file.size));
 };
 
 // Remember when Neon Object Storage S3 isn't configured for the session so we fall
@@ -189,59 +155,38 @@ const STORAGE_COMPRESSION = { maxSizeMB: 2.5, maxWidthOrHeight: 2560, useWebWork
 // about seven pixels per degree — visibly soft. These get their own budget.
 const PANORAMA_COMPRESSION = { maxSizeMB: 6, maxWidthOrHeight: 5120, useWebWorker: true };
 // Only reachable when Neon Object Storage S3 is unavailable: compact inline payload that stays well under Vercel's 4.5MB body cap.
-const INLINE_IMAGE_COMPRESSION = { maxSizeMB: 0.14, maxWidthOrHeight: 1080, useWebWorker: true };
+const INLINE_IMAGE_COMPRESSION = DEFAULT_INLINE_IMAGE_COMPRESSION;
 const MAX_INLINE_PAYLOAD_CHARS = 2_400_000;
 
 const inlinePayloadSize = (items: string[]) =>
   items.reduce((sum, item) => sum + (isDataUrl(item) ? item.length : 0), 0);
 
 /** Compresses and stores an image, preferring Object Storage with an inline fallback. */
-const storeImage = async (file: File, options = STORAGE_COMPRESSION): Promise<string> => {
-  if (!storageUnavailable) {
-    try {
-      const compressed = await imageCompression(file, options);
-      return await uploadToStorage(compressed, file.name);
-    } catch (err) {
-      console.warn('Object storage upload failed — falling back to inline base64', err);
-      if (isMissingBucket(err)) storageUnavailable = true;
-    }
-  }
-  const compressed = await imageCompression(file, INLINE_IMAGE_COMPRESSION);
-  return fileToDataUrl(compressed);
-};
+const storeImage = async (file: File, options = STORAGE_COMPRESSION): Promise<string> =>
+  storeImageWithFallback({
+    file,
+    storagePrefix: `properties/${getCurrentStorageUid()}`,
+    compression: options,
+    inlineCompression: INLINE_IMAGE_COMPRESSION,
+    skipStorage: storageUnavailable,
+    onStorageUnavailable: () => { /* isMissingBucket checked in service */ storageUnavailable = true; },
+  });
 
-/** Stores a legal document (image or PDF) — Storage first, compact inline fallback. */
-const storeDocument = async (file: File): Promise<string> => {
-  if (!storageUnavailable) {
-    try { return await uploadToStorage(file, file.name); }
-    catch (err) {
-      console.warn('Storage document upload failed — inline fallback', err);
-      if (isMissingBucket(err)) storageUnavailable = true;
-      else throw err;
-    }
-  }
-  if (file.type.startsWith('image/')) {
-    const compressed = await imageCompression(file, INLINE_IMAGE_COMPRESSION);
-    return fileToDataUrl(compressed);
-  }
-  if (file.size > 1_200_000) {
-    throw new Error('Document exceeds 1.2MB inline fallback limit without Object Storage.');
-  }
-  return fileToDataUrl(file);
-};
+/** Stores a legal document (image or PDF) under the private legal key prefix — Storage first, compact inline fallback. */
+const storeDocument = async (file: File): Promise<string> =>
+  storeDocumentWithFallback({
+    file,
+    storagePrefix: `properties/${getCurrentStorageUid()}/legal`,
+    inlineCompression: INLINE_IMAGE_COMPRESSION,
+    skipStorage: storageUnavailable,
+    onStorageUnavailable: () => { /* isMissingBucket checked in service */ storageUnavailable = true; },
+  });
 
 /** Converts Arabic-Indic (٠-٩) and Persian (۰-۹) numerals to Latin 0-9. */
-const toLatinDigits = (s: string) =>
-  s.replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
-   .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06F0));
+const toLatinDigits = normalizeNumerals;
 
-/** True for a recognised virtual-tour link (Matterport / Polycam / Kuula). */
-const isLikelyTourUrl = (raw: string) => {
-  try {
-    const h = new URL((raw || '').trim()).hostname.replace(/^www\./, '');
-    return h.endsWith('matterport.com') || h.endsWith('poly.cam') || h.endsWith('kuula.co');
-  } catch { return false; }
-};
+/** True for a recognised virtual-tour link (Matterport / Polycam / Kuula) over strict HTTPS. */
+const isLikelyTourUrl = (raw: string) => safeTourUrl(raw) !== null;
 
 export const AddListingPage = ({ onAdd, onAddMany, onUpdate, mode = 'create', initialProperty, t, isRtl, isAdmin, isSuperAdmin, defaultYallaSahel = false }: { onAdd: (prop: Omit<Property, 'id'>) => Promise<void>, onAddMany?: (props: Omit<Property, 'id'>[]) => Promise<void>, onUpdate?: (id: string, patch: Record<string, unknown>) => Promise<void>, mode?: 'create' | 'edit', initialProperty?: Property, t: any, isRtl: boolean, isAdmin: boolean, isSuperAdmin: boolean, defaultYallaSahel?: boolean }) => {
   const isEdit = mode === 'edit' && !!initialProperty;
@@ -286,6 +231,7 @@ export const AddListingPage = ({ onAdd, onAddMany, onUpdate, mode = 'create', in
   const [threeDTour, setThreeDTour] = useState<ThreeDTourAsset | undefined>(seed?.threeDTour);
   const [showScanQualityAudit, setShowScanQualityAudit] = useState(!!seed?.threeDTour?.qualityReport);
   const [useCaptureWizard, setUseCaptureWizard] = useState(false);
+  const [draftPropertyId, setDraftPropertyId] = useState<string>(createDraftPropertyId);
 
   const PRESET_ROOM_WAYPOINTS = [
     { id: 'reception', name: 'Reception & Living Hall', nameAr: 'الريسبشن ومنطقة المعيشة', position: [0, 0.4, 0] as [number, number, number] },
@@ -510,13 +456,18 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       }
       let unitCount = 0;
       if (Array.isArray(data.units) && data.units.length > 1) {
+        const finiteDigitStr = (val: unknown) => {
+          if (val === null || val === undefined || val === '') return '';
+          const n = Number(val);
+          return Number.isFinite(n) ? String(n) : '';
+        };
         const variants = data.units.slice(0, 20).map((u: any) => ({
           title: typeof u.title === 'string' ? u.title : '',
           propertyType: PROPERTY_TYPES.some(p => p.value === u.propertyType) ? u.propertyType : (PROPERTY_TYPES.some(p => p.value === data.propertyType) ? data.propertyType : 'Apartment'),
-          bedrooms: u.bedrooms != null ? String(u.bedrooms) : '',
-          bathrooms: u.bathrooms != null ? String(u.bathrooms) : '',
-          area: u.area != null ? String(u.area) : '',
-          areaTo: u.areaTo != null ? String(u.areaTo) : '',
+          bedrooms: finiteDigitStr(u.bedrooms),
+          bathrooms: finiteDigitStr(u.bathrooms),
+          area: finiteDigitStr(u.area),
+          areaTo: finiteDigitStr(u.areaTo),
           price: u.price != null ? String(u.price).replace(/[^0-9]/g, '') : '',
         }));
         setUnitVariants(variants);
@@ -544,22 +495,19 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
     const file = e.target.files?.[0];
     e.target.value = ''; // allow re-selecting the same file
     if (!file) return;
+    if (legalDocs.length >= MAX_LEGAL_DOCS) {
+      alert(isRtl
+        ? `الحد الأقصى ${MAX_LEGAL_DOCS} مستندات.`
+        : `You can attach at most ${MAX_LEGAL_DOCS} documents.`);
+      return;
+    }
     setExtractingOCR(true);
     // 1) Persist the document itself so it's never lost (was previously discarded).
     try {
       const url = await storeDocument(file);
       // isValidProperty caps legalDocs at 10; going over makes every later save
       // fail with a generic error the user cannot act on.
-      let capped = false;
-      setLegalDocs(prev => {
-        if (prev.length >= MAX_LEGAL_DOCS) { capped = true; return prev; }
-        return [...prev, url];
-      });
-      if (capped) {
-        alert(isRtl
-          ? `الحد الأقصى ${MAX_LEGAL_DOCS} مستندات.`
-          : `You can attach at most ${MAX_LEGAL_DOCS} documents.`);
-      }
+      setLegalDocs(prev => prev.length >= MAX_LEGAL_DOCS ? prev : [...prev, url]);
     } catch (docErr) {
       console.error('Failed to store legal document', docErr);
       // Carrying on would let the OCR below fill in a registry number for a
@@ -909,15 +857,25 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
           return;
         }
         // One listing per unit type, all sharing the project-level data.
+        const finiteNumber = (raw: string): number | undefined => {
+          if (raw === '') return undefined;
+          const n = Number(raw);
+          return Number.isFinite(n) ? n : undefined;
+        };
         const list = unitVariants.map((v) => {
           const p: any = { ...newProperty };
           p.title = v.title.trim() ? `${newProperty.title} — ${v.title.trim()}` : newProperty.title;
           if (v.propertyType) p.propertyType = v.propertyType;
-          if (v.bedrooms !== '') p.bedrooms = Number(v.bedrooms);
-          if (v.bathrooms !== '') p.bathrooms = Number(v.bathrooms);
-          if (v.area !== '') p.area = Number(v.area);
-          if (v.areaTo !== '' && Number(v.areaTo) > 0) p.areaTo = Number(v.areaTo); else delete p.areaTo;
-          if (v.price !== '') p.price = Number(v.price);
+          const unitBeds = finiteNumber(v.bedrooms);
+          if (unitBeds !== undefined) p.bedrooms = unitBeds;
+          const unitBaths = finiteNumber(v.bathrooms);
+          if (unitBaths !== undefined) p.bathrooms = unitBaths;
+          const unitArea = finiteNumber(v.area);
+          if (unitArea !== undefined) p.area = unitArea;
+          const unitAreaTo = finiteNumber(v.areaTo);
+          if (unitAreaTo !== undefined && unitAreaTo > 0) p.areaTo = unitAreaTo; else delete p.areaTo;
+          const unitPrice = finiteNumber(v.price);
+          if (unitPrice !== undefined) p.price = unitPrice;
           p.unitCode = `HET-${Math.floor(10000 + Math.random() * 90000)}`;
           return p as Omit<Property, 'id'>;
         });
@@ -947,6 +905,10 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       setAmenities([]);
       setPaymentPlans([]);
       setUnitVariants([]);
+      setThreeDTour(undefined);
+      setShowScanQualityAudit(false);
+      setUseCaptureWizard(false);
+      setDraftPropertyId(createDraftPropertyId());
       setStep(1);
     } catch (err: any) {
       console.error("Failed to publish property", err);
@@ -1358,6 +1320,7 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                                       const removed = images[i];
                                       const next = images.filter((_, idx) => idx !== i);
                                       setImages(next);
+                                      void deleteUploadedMediaUrl(removed, storagePathFromUrl);
                                       // keep the main image in sync when it gets deleted
                                       if (formData.imageUrl === removed) {
                                         setFormData(prev => ({ ...prev, imageUrl: next[0] || '' }));
@@ -1415,7 +1378,7 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                          <div className="text-center p-4">
                             <Upload className="text-slate-400 mx-auto mb-2 group-hover:text-brand-500 transition-colors" size={32} />
                             <p className="text-sm font-bold text-slate-700 dark:text-slate-300">{isRtl ? 'انقر لرفع فيديو' : 'Click to Upload Video'}</p>
-                            <p className="text-xs text-slate-500 mt-1">{isRtl ? 'الحد الأقصى 50 ميجابايت' : 'Max size 50MB'}</p>
+                            <p className="text-xs text-slate-500 mt-1">{isRtl ? 'الحد الأقصى 80 ميجابايت' : 'Max size 80MB'}</p>
                          </div>
                       )}
                     </label>
@@ -1453,7 +1416,11 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                         <div key={i} className="relative aspect-video rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 group">
                           <img src={img} className="w-full h-full object-cover" alt="Panorama" />
                           <span className="absolute top-1.5 start-1.5 bg-brand-600 text-white text-[9px] font-black px-1.5 py-0.5 rounded">360°</span>
-                          <button onClick={() => setPanoramas(panoramas.filter((_, idx) => idx !== i))} aria-label={isRtl ? `حذف صورة 360 رقم ${i + 1}` : `Delete 360 photo ${i + 1}`} className="absolute top-1.5 end-1.5 bg-red-500 text-white p-1 rounded-full opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity hover:bg-red-600 cursor-pointer">
+                          <button onClick={() => {
+                            const removed = panoramas[i];
+                            setPanoramas(panoramas.filter((_, idx) => idx !== i));
+                            void deleteUploadedMediaUrl(removed, storagePathFromUrl);
+                          }} aria-label={isRtl ? `حذف صورة 360 رقم ${i + 1}` : `Delete 360 photo ${i + 1}`} className="absolute top-1.5 end-1.5 bg-red-500 text-white p-1 rounded-full opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity hover:bg-red-600 cursor-pointer">
                             <X size={14} aria-hidden="true" />
                           </button>
                         </div>
@@ -1543,7 +1510,7 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                   {useCaptureWizard && (
                     <div className="mb-6">
                       <CaptureWizard
-                        propertyId={seed?.id || 'new-property'}
+                        propertyId={seed?.id || draftPropertyId}
                         initialTour={threeDTour}
                         onTourGenerated={(t) => {
                           setThreeDTour(t);
@@ -1836,10 +1803,13 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                    </div>
                    {legalDocs.length > 0 && (
                      <div className="mt-4 flex flex-wrap gap-2">
-                       {legalDocs.map((_, i) => (
+                       {legalDocs.map((docUrl, i) => (
                          <span key={i} className="inline-flex items-center gap-2 bg-white dark:bg-slate-800 border border-orange-200 dark:border-orange-500/30 text-orange-700 dark:text-orange-300 text-xs font-bold px-3 py-1.5 rounded-lg">
                            <FileText size={14} /> {isRtl ? `مستند ${i + 1}` : `Document ${i + 1}`}
-                            <button onClick={() => setLegalDocs(prev => prev.filter((_, idx) => idx !== i))} aria-label={isRtl ? `حذف المستند ${i + 1}` : `Delete document ${i + 1}`} className="hover:text-red-600 p-1 focus:outline-none focus:ring-2 focus:ring-red-400 rounded cursor-pointer"><X size={14} aria-hidden="true" /></button>
+                            <button onClick={() => {
+                              setLegalDocs(prev => prev.filter((_, idx) => idx !== i));
+                              void deleteUploadedMediaUrl(docUrl, storagePathFromUrl);
+                            }} aria-label={isRtl ? `حذف المستند ${i + 1}` : `Delete document ${i + 1}`} className="hover:text-red-600 p-1 focus:outline-none focus:ring-2 focus:ring-red-400 rounded cursor-pointer"><X size={14} aria-hidden="true" /></button>
                          </span>
                        ))}
                      </div>

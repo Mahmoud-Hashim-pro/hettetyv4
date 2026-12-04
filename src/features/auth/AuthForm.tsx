@@ -21,7 +21,7 @@ import {
   signInWithEmailAndPassword,
   startGoogleSignIn,
 } from '../../firebase';
-import { SUPER_ADMIN_EMAILS } from '../../constants';
+import { resolveEffectiveRole } from '../../core/domain/rbac';
 import { BrandLogo } from '../../components/BrandLogo';
 import { BrandButton } from '../../shared/ui/BrandButton';
 
@@ -222,9 +222,7 @@ export const AuthForm: React.FC<AuthFormProps> = ({
           uid: result.user.uid,
           name,
           email,
-          role: SUPER_ADMIN_EMAILS.includes(email.toLowerCase())
-            ? 'admin'
-            : 'user',
+          role: resolveEffectiveRole(email),
           createdAt: new Date().toISOString(),
         }).catch(() => undefined);
         onSubmit(email);
@@ -271,69 +269,8 @@ export const AuthForm: React.FC<AuthFormProps> = ({
       <div className="pointer-events-none absolute -bottom-24 -end-24 w-96 h-96 rounded-full bg-accent-200/35 dark:bg-accent-900/15 blur-3xl" />
 
       <div className="relative z-10 max-w-5xl w-full bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200/80 dark:border-slate-800 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-        {/* Start Architectural Editorial Showcase Panel */}
-        <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between relative overflow-hidden bg-gradient-to-br from-brand-950 via-brand-700 to-brand-600 text-white p-10 text-start">
-          {/* Decorative blueprint grid & warm amber glow */}
-          <div
-            className="pointer-events-none absolute inset-0 opacity-15"
-            style={{
-              backgroundImage:
-                'linear-gradient(rgba(255,255,255,0.14) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.14) 1px, transparent 1px)',
-              backgroundSize: '34px 34px',
-            }}
-          />
-          <div className="pointer-events-none absolute -bottom-16 -end-16 w-64 h-64 rounded-full bg-accent-500/25 blur-3xl" />
-          <div className="pointer-events-none absolute top-16 -end-12 w-36 h-36 rounded-3xl border border-white/15 rotate-12" />
-
-          <div className="relative z-10">
-            <BrandLogo variant="horizontal" color="white" isRtl={isRtl} className="h-11 mb-9" />
-
-            <p className="inline-flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-widest text-accent-300 mb-3">
-              <span>{isRtl ? 'ابحث. ثق. امتلك.' : 'FIND. TRUST. OWN.'}</span>
-            </p>
-
-            <h2 className="text-2xl xl:text-3xl font-heading font-black leading-snug mb-3">
-              {isRtl
-                ? 'بوابتك الذكية لاستكشاف العقارات في مصر'
-                : 'Your spatial gateway to Egyptian real estate'}
-            </h2>
-
-            <p className="text-sm text-brand-200/90 leading-relaxed mb-8">
-              {isRtl
-                ? 'احتفظ بالوحدات المفضلة لديك، قارن بين المشروعات، وأدر إعلاناتك ومستنداتك من مكان واحد.'
-                : 'Save favorite homes, compare developments side by side, and manage your listings and workspace in one place.'}
-            </p>
-
-            <div className="space-y-4">
-              {pillars.map((pillar, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-start gap-3.5 rounded-2xl bg-white/[0.07] backdrop-blur-md border border-white/10 p-3.5"
-                >
-                  <div className="w-9 h-9 rounded-xl bg-accent-500/20 border border-accent-400/30 text-accent-300 flex items-center justify-center shrink-0">
-                    {pillar.icon}
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="text-sm font-extrabold text-white leading-tight mb-0.5">
-                      {pillar.title}
-                    </h3>
-                    <p className="text-xs text-brand-200/85 leading-relaxed">
-                      {pillar.desc}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="relative z-10 pt-8 mt-8 border-t border-white/15 flex items-center justify-between text-[11px] font-semibold text-brand-200/80">
-            <span>{isRtl ? 'القاهرة · الشيخ زايد · الساحل' : 'Cairo · Zayed · North Coast'}</span>
-            <span>HETTETY Platform</span>
-          </div>
-        </aside>
-
-        {/* End Form Panel */}
-        <div className="lg:col-span-7 p-7 sm:p-10 lg:p-12 flex flex-col justify-center text-start">
+        {/* Form Panel (first in DOM so <h1> precedes <aside> headings; visually placed second on lg via order) */}
+        <div className="lg:col-span-7 lg:order-2 p-7 sm:p-10 lg:p-12 flex flex-col justify-center text-start">
           {/* Mobile Brand Header */}
           <div className="mb-6 lg:hidden text-brand-600 dark:text-white">
             <BrandLogo variant="horizontal" color="currentColor" isRtl={isRtl} className="h-9" />
@@ -458,7 +395,7 @@ export const AuthForm: React.FC<AuthFormProps> = ({
                         : 'Show password'
                   }
                   aria-pressed={showPassword}
-                  className="absolute top-1/2 -translate-y-1/2 end-2.5 p-2 rounded-lg text-slate-400 hover:text-brand-600 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-700/60 transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500"
+                  className="absolute top-1/2 -translate-y-1/2 end-2.5 p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-700/60 transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500"
                 >
                   {showPassword ? (
                     <EyeOff size={17} aria-hidden="true" />
@@ -602,6 +539,67 @@ export const AuthForm: React.FC<AuthFormProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Architectural Editorial Showcase Panel (order-1 visually puts it at the start side on lg) */}
+        <aside className="hidden lg:flex lg:col-span-5 lg:order-1 flex-col justify-between relative overflow-hidden bg-gradient-to-br from-brand-950 via-brand-700 to-brand-600 text-white p-10 text-start">
+          {/* Decorative blueprint grid & warm amber glow */}
+          <div
+            className="pointer-events-none absolute inset-0 opacity-15"
+            style={{
+              backgroundImage:
+                'linear-gradient(rgba(255,255,255,0.14) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.14) 1px, transparent 1px)',
+              backgroundSize: '34px 34px',
+            }}
+          />
+          <div className="pointer-events-none absolute -bottom-16 -end-16 w-64 h-64 rounded-full bg-accent-500/25 blur-3xl" />
+          <div className="pointer-events-none absolute top-16 -end-12 w-36 h-36 rounded-3xl border border-white/15 rotate-12" />
+
+          <div className="relative z-10">
+            <BrandLogo variant="horizontal" color="white" isRtl={isRtl} className="h-11 mb-9" />
+
+            <p className="inline-flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-widest text-accent-300 mb-3">
+              <span>{isRtl ? 'ابحث. ثق. امتلك.' : 'FIND. TRUST. OWN.'}</span>
+            </p>
+
+            <h2 className="text-2xl xl:text-3xl font-heading font-black leading-snug mb-3">
+              {isRtl
+                ? 'بوابتك الذكية لاستكشاف العقارات في مصر'
+                : 'Your spatial gateway to Egyptian real estate'}
+            </h2>
+
+            <p className="text-sm text-brand-200/90 leading-relaxed mb-8">
+              {isRtl
+                ? 'احتفظ بالوحدات المفضلة لديك، قارن بين المشروعات، وأدر إعلاناتك ومستنداتك من مكان واحد.'
+                : 'Save favorite homes, compare developments side by side, and manage your listings and workspace in one place.'}
+            </p>
+
+            <div className="space-y-4">
+              {pillars.map((pillar, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-start gap-3.5 rounded-2xl bg-white/[0.07] backdrop-blur-md border border-white/10 p-3.5"
+                >
+                  <div className="w-9 h-9 rounded-xl bg-accent-500/20 border border-accent-400/30 text-accent-300 flex items-center justify-center shrink-0">
+                    {pillar.icon}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-white leading-tight mb-0.5">
+                      {pillar.title}
+                    </h3>
+                    <p className="text-xs text-brand-200/85 leading-relaxed">
+                      {pillar.desc}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="relative z-10 pt-8 mt-8 border-t border-white/15 flex items-center justify-between text-[11px] font-semibold text-brand-200/80">
+            <span>{isRtl ? 'القاهرة · الشيخ زايد · الساحل' : 'Cairo · Zayed · North Coast'}</span>
+            <span>{isRtl ? 'منصة حِتّتي' : 'HETTETY Platform'}</span>
+          </div>
+        </aside>
       </div>
     </section>
   );

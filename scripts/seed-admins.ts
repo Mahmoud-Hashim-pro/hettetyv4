@@ -9,7 +9,7 @@ dotenv.config();
 
 import crypto from 'crypto';
 import { getNeonSql, ensureNeonSchema, isNeonConfigured, writeAuditLog } from '../api/_lib/neon.js';
-import { SUPER_ADMIN_EMAILS, hashPassword, normalizeEmail } from '../api/_lib/auth.js';
+import { hashPassword, isSuperAdminEmail, normalizeEmail } from '../api/_lib/auth.js';
 
 const DEFAULT_ADMIN_PASSWORD = process.env.ADMIN_INITIAL_PASSWORD || 'Hettety@Admin2026!';
 
@@ -49,7 +49,7 @@ const ADMIN_ACCOUNTS: AdminSeedConfig[] = [
     email: 'admin@hettety.com',
     name: 'Hettety Chief Admin',
     phone: '+20 100 000 0000',
-    role: 'super_admin',
+    role: 'admin',
   },
 ];
 
@@ -73,6 +73,7 @@ async function main() {
 
   for (const account of ADMIN_ACCOUNTS) {
     const cleanEmail = normalizeEmail(account.email);
+    const effectiveRole: AdminSeedConfig['role'] = isSuperAdminEmail(cleanEmail) ? 'super_admin' : account.role;
     const userId = `usr_admin_${crypto.createHash('md5').update(cleanEmail).digest('hex').slice(0, 12)}`;
 
     // Upsert into users table
@@ -83,13 +84,13 @@ async function main() {
       )
       VALUES (
         ${userId}, ${cleanEmail}, ${passwordHash}, ${account.name},
-        ${account.phone || ''}, ${account.role}, 'verified',
+        ${account.phone || ''}, ${effectiveRole}, 'verified',
         FALSE, NULL, '{"theme":"dark","language":"ar"}',
         ${nowIso}::timestamptz, ${nowIso}::timestamptz
       )
       ON CONFLICT (email) DO UPDATE SET
         password_hash = ${passwordHash},
-        role = ${account.role},
+        role = ${effectiveRole},
         name = ${account.name},
         kyc_status = 'verified',
         is_suspended = FALSE
@@ -101,7 +102,7 @@ async function main() {
     await writeAuditLog({
       actorId: userId,
       actorEmail: cleanEmail,
-      actorRole: account.role,
+      actorRole: effectiveRole,
       action: 'ADMIN_SEED_INITIALIZED',
       resourceType: 'user',
       resourceId: userId,

@@ -21,9 +21,11 @@ import {
   getActiveRateLimiterBackend,
 } from './_lib/rateLimiter.js';
 import {
-  verifyAuthHeader,
+  verifyAuthHeaderAsync,
   getQueryParams,
+  getClientIp,
 } from './_lib/auth.js';
+import { parseJsonBodyStrict } from './_lib/validation.js';
 
 const MAX_BODY_CHARS = 4_000_000;
 
@@ -180,20 +182,18 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const rawIp =
-    (req.headers && (req.headers['x-forwarded-for'] || req.headers['x-real-ip'])) ||
-    req.socket?.remoteAddress ||
-    '127.0.0.1';
-  const ip = sanitizeClientIdentifier(Array.isArray(rawIp) ? rawIp[0] : String(rawIp));
+  const ip = sanitizeClientIdentifier(getClientIp(req));
 
   let userId: string | undefined = undefined;
+  let isAdmin = false;
   const authHeader = req.headers?.authorization || req.headers?.Authorization;
   if (authHeader && String(authHeader).startsWith('Bearer ')) {
     const idToken = String(authHeader).slice(7).trim();
 
-    const verifiedNeon = verifyAuthHeader(req);
+    const verifiedNeon = await verifyAuthHeaderAsync(req);
     if (verifiedNeon) {
       userId = verifiedNeon.uid;
+      isAdmin = Boolean(verifiedNeon.isAdmin);
     } else if (
       process.env.NODE_ENV === 'test' &&
       (idToken.startsWith('test_') || idToken.startsWith('mock_') || idToken.length < 50)
@@ -221,7 +221,11 @@ export default async function handler(req: any, res: any) {
     if (raw.length > MAX_BODY_CHARS) {
       return res.status(413).json({ error: 'Request too large' });
     }
-    const parsed = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body;
+    const bodyCheck = parseJsonBodyStrict(req);
+    if (!bodyCheck.ok) {
+      return res.status(400).json({ error: bodyCheck.error, transient: false });
+    }
+    const parsed = bodyCheck.data;
 
     const rateLimit = await checkDistributedRateLimit({
       ip,
@@ -239,7 +243,7 @@ export default async function handler(req: any, res: any) {
     }
 
     const aiReq = validate(parsed);
-    aiReq.contents = await resolveFileUrls(aiReq.contents, userId);
+    aiReq.contents = await resolveFileUrls(aiReq.contents, userId, isAdmin);
 
     const candidates = resolveCandidates(aiReq);
 

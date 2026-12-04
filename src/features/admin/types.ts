@@ -314,9 +314,9 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   defaultCurrency: 'EGP',
   storageProvider: 'neon_storage',
   maxUploadImagesPerProperty: 40,
-  seoSiteTitle: 'HETTETY | Smart Egyptian Real Estate, 3D Tours & AI Advisor',
+  seoSiteTitle: 'HETTETY | حتتي — Luxury Real Estate & 3D Spatial Discovery in Egypt',
   seoDefaultDescription:
-    'Discover verified Egyptian real estate with immersive 3D Gaussian Splatting tours, escrow protection, and an AI real estate advisor.',
+    'Verified luxury properties, compounds, coastal residences, and interactive 3D digital twins across Egypt.',
   updatedBy: 'system',
   updatedAt: new Date().toISOString(),
 };

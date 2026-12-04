@@ -83,7 +83,7 @@ export const PaymentPage: React.FC<PaymentPageProps> = ({
       icon: <PhoneCall size={17} aria-hidden="true" />,
       title: isRtl ? 'تواصل فريق حتتي' : 'Team Follow-Up',
       desc: isRtl
-        ? 'فريق هيتيتي بيراجع الطلب ويتواصل معاك.'
+        ? 'فريق حتتي بيراجع الطلب ويتواصل معاك.'
         : 'The HETTETY team reviews it and contacts you.',
     },
     {
@@ -106,7 +106,7 @@ export const PaymentPage: React.FC<PaymentPageProps> = ({
         <button
           type="button"
           onClick={onCancel}
-          className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-accent-400 mb-3 transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-accent-400 mb-3 transition-colors cursor-pointer"
         >
           {isRtl ? (
             <ArrowRight size={14} aria-hidden="true" />
@@ -246,7 +246,7 @@ export const PaymentPage: React.FC<PaymentPageProps> = ({
                 />
                 <span className="text-xs font-extrabold text-slate-800 dark:text-slate-200 tabular-nums">
                   {property.area}
-                  {property.areaTo ? `–${property.areaTo}` : ''} m²
+                  {property.areaTo ? `–${property.areaTo}` : ''} {isRtl ? 'م²' : 'm²'}
                 </span>
               </div>
             </div>
@@ -268,12 +268,12 @@ export const PaymentPage: React.FC<PaymentPageProps> = ({
             {/* No card fields: nothing here charges a card. Collecting card numbers
                 that go nowhere is a liability, so this is strictly an honest enquiry. */}
             <div className="bg-brand-50/70 dark:bg-brand-950/35 border border-brand-100 dark:border-brand-900/60 rounded-2xl p-5 sm:p-6">
-              <h3 className="font-heading font-black text-slate-900 dark:text-white mb-5 flex items-center gap-2.5 text-base sm:text-lg">
-                <div className="p-2 rounded-xl bg-brand-600 text-white">
+              <h2 className="font-heading font-black text-slate-900 dark:text-white mb-5 flex items-center gap-2.5 text-base sm:text-lg">
+                <span className="inline-flex p-2 rounded-xl bg-brand-600 text-white">
                   <FileCheck size={18} aria-hidden="true" />
-                </div>
+                </span>
                 <span>{isRtl ? 'إيه اللي هيحصل دلوقتي؟' : 'What happens next?'}</span>
-              </h3>
+              </h2>
 
               {/* Visual 3-Step Progress Track */}
               <ol className="space-y-4">

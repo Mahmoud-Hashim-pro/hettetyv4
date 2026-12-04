@@ -44,7 +44,7 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
             <button
               type="button"
               onClick={() => onNavigate('home')}
-              aria-label="HETTETY Home"
+              aria-label={isRtl ? 'الصفحة الرئيسية حتتي' : 'HETTETY Home'}
               className="inline-flex items-center cursor-pointer focus:outline-none focus:ring-2 focus:ring-accent-400 rounded-xl"
             >
               <BrandLogo
@@ -52,6 +52,7 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
                 color="white"
                 isDark={true}
                 isRtl={isRtl}
+                decorative
                 className="h-10 w-auto"
               />
             </button>
@@ -77,13 +78,13 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
 
           {/* Column 2: Services & Platform Discovery */}
           <div className="lg:col-span-3">
-            <h3
+            <h2
               className={`text-white font-black text-sm mb-5 ${
                 isRtl ? 'font-cairo' : 'uppercase tracking-[0.18em]'
               }`}
             >
               {t.footer_services}
-            </h3>
+            </h2>
             <ul className="space-y-3 text-sm">
               <li>
                 <button
@@ -135,13 +136,13 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
 
           {/* Column 3: Company & Governance */}
           <div className="lg:col-span-2">
-            <h3
+            <h2
               className={`text-white font-black text-sm mb-5 ${
                 isRtl ? 'font-cairo' : 'uppercase tracking-[0.18em]'
               }`}
             >
               {t.footer_company}
-            </h3>
+            </h2>
             <ul className="space-y-3 text-sm">
               <li>
                 <button
@@ -193,20 +194,24 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
 
           {/* Column 4: Connect & Direct Support */}
           <div className="lg:col-span-3 space-y-5">
-            <h3
+            <h2
               className={`text-white font-black text-sm ${
                 isRtl ? 'font-cairo' : 'uppercase tracking-[0.18em]'
               }`}
             >
               {t.footer_connect}
-            </h3>
+            </h2>
 
             <div className="flex flex-wrap gap-3">
               <a
                 href="https://www.tiktok.com/@hettety5?_r=1&_t=ZS-95rJ2NUzN2b"
                 target="_blank"
-                rel="noreferrer"
-                aria-label="HETTETY on TikTok (opens in new window)"
+                rel="noopener noreferrer"
+                aria-label={
+                  isRtl
+                    ? 'حتتي على تيك توك (يفتح في نافذة جديدة)'
+                    : 'HETTETY on TikTok (opens in new window)'
+                }
                 className="w-12 h-12 min-w-[48px] min-h-[48px] bg-white/5 border border-white/10 rounded-2xl hover:bg-accent-500 hover:border-accent-500 cursor-pointer flex items-center justify-center text-white transition-all duration-200 hover:-translate-y-0.5 focus:outline-none focus:ring-2 focus:ring-accent-400"
               >
                 <svg
@@ -227,8 +232,12 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
               <a
                 href="https://www.instagram.com/hettety_realstate?igsh=Z3Y4NXB4ZHN3cXFu"
                 target="_blank"
-                rel="noreferrer"
-                aria-label="HETTETY on Instagram (opens in new window)"
+                rel="noopener noreferrer"
+                aria-label={
+                  isRtl
+                    ? 'حتتي على إنستغرام (يفتح في نافذة جديدة)'
+                    : 'HETTETY on Instagram (opens in new window)'
+                }
                 className="w-12 h-12 min-w-[48px] min-h-[48px] bg-white/5 border border-white/10 rounded-2xl hover:bg-accent-500 hover:border-accent-500 cursor-pointer flex items-center justify-center text-white transition-all duration-200 hover:-translate-y-0.5 focus:outline-none focus:ring-2 focus:ring-accent-400"
               >
                 <svg
@@ -245,30 +254,6 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ t = {}, isRtl, onNavigat
                   <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
                   <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
                   <line x1="17.5" y1="6.5" x2="17.51" y2="6.5" />
-                </svg>
-              </a>
-
-              <a
-                href="https://linkedin.com"
-                target="_blank"
-                rel="noreferrer"
-                aria-label="HETTETY on LinkedIn (opens in new window)"
-                className="w-12 h-12 min-w-[48px] min-h-[48px] bg-white/5 border border-white/10 rounded-2xl hover:bg-accent-500 hover:border-accent-500 cursor-pointer flex items-center justify-center text-white transition-all duration-200 hover:-translate-y-0.5 focus:outline-none focus:ring-2 focus:ring-accent-400"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  width="20"
-                  height="20"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  fill="none"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-2-2 2 2 0 0 0-2 2v7h-4v-7a6 6 0 0 1 6-6z" />
-                  <rect x="2" y="9" width="4" height="12" />
-                  <circle cx="4" cy="4" r="2" />
                 </svg>
               </a>
             </div>

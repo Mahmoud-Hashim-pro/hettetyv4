@@ -784,7 +784,7 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
       // Public Listings route -> index, follow
       const listingsMeta = buildPageSeoMetadata('listings', { isRtl: false });
       manager.apply(listingsMeta);
-      expect(document.title).toBe('Verified Properties for Sale & Rent in Egypt | HETTETY');
+      expect(document.title).toBe('Document-Reviewed Properties for Sale & Rent in Egypt | HETTETY');
       expect(
         document.head.querySelector('meta[name="description"]')?.getAttribute('content')
       ).toContain('New Cairo');
@@ -833,9 +833,9 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
       expect((listing.offers as any).price).toBe(20_000_000);
       expect((listing.offers as any).priceCurrency).toBe('EGP');
       expect((listing.offers as any).availability).toBe('https://schema.org/InStock');
-      expect((listing.floorSize as any).value).toBe(500);
-      expect((listing.floorSize as any).unitCode).toBe('MTK');
-      expect((listing.geo as any).latitude).toBe(30.025);
+      expect((listing.mainEntity as any).floorSize.value).toBe(500);
+      expect((listing.mainEntity as any).floorSize.unitCode).toBe('MTK');
+      expect((listing.mainEntity as any).geo.latitude).toBe(30.025);
       expect((listing.provider as any).name).toBe('Emaar Misr');
 
       // Verify JSON-LD script injection into document.head via apply()

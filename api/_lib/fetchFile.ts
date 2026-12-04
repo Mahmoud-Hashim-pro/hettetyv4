@@ -1,10 +1,21 @@
 /**
  * Turns { fileUrl } parts into { inlineData } by fetching them server-side.
  *
- * Only Firebase Storage download URLs are fetched. That host is Google's own and
- * the app already stores every upload there, so this is not a general-purpose
- * fetcher: an arbitrary URL is refused rather than proxied.
+ * Strictly pinned to:
+ *   1. Official Firebase Storage download URLs for the configured project bucket.
+ *   2. Neon-staged `/api/storage?action=file&path=...` paths (read directly from S3).
+ *   3. Configured Neon Object Storage S3 endpoint/bucket URLs.
+ * Arbitrary external hosts, metadata IPs, redirects, and cross-user private assets
+ * are strictly refused to prevent SSRF and IDOR.
  */
+import { ensureNeonSchema, getNeonSql, isNeonConfigured } from './neon.js';
+import {
+  getNeonObjectForFetch,
+  getNeonStorageBucket,
+  getNeonStorageEndpoint,
+  isNeonStorageConfigured,
+  sanitizeStorageKey,
+} from './storage.js';
 import { Message, Part, ProviderError } from './types.js';
 
 const STORAGE_HOST = 'firebasestorage.googleapis.com';
@@ -24,65 +35,232 @@ const ALLOWED_MIME_TYPES = new Set([
   'video/mp4',
 ]);
 
-function assertFetchable(raw: string, callerUid?: string, isAdmin?: boolean): URL {
+function getAllowedAppOrigins(): Set<string> {
+  const hosts = new Set<string>(['hettety.vercel.app', 'localhost', '127.0.0.1']);
+  for (const raw of [process.env.APP_URL, process.env.VERCEL_URL]) {
+    if (!raw) continue;
+    try {
+      const candidate = raw.trim().startsWith('http') ? raw.trim() : `https://${raw.trim()}`;
+      hosts.add(new URL(candidate).hostname.toLowerCase());
+    } catch {
+      // Ignore invalid env URL
+    }
+  }
+  return hosts;
+}
+
+async function isPropertyOwnerInNeon(propertyId: string, callerUid?: string): Promise<boolean> {
+  if (!callerUid || !isNeonConfigured()) return false;
+  try {
+    await ensureNeonSchema();
+    const sql = getNeonSql();
+    const rows = (await sql`
+      SELECT author_uid FROM properties WHERE id = ${propertyId} LIMIT 1
+    `) as Record<string, any>[];
+    return Boolean(rows[0]?.author_uid && rows[0].author_uid === callerUid);
+  } catch {
+    return false;
+  }
+}
+
+async function assertObjectNamespaceAndOwnership(
+  storageObjectPath: string,
+  callerUid: string | undefined,
+  isAdmin: boolean | undefined,
+  allowUploadsNamespace: boolean
+): Promise<void> {
+  const normalized = storageObjectPath.replace(/^\/+/, '');
+  if (normalized.includes('..') || normalized.includes('\\')) {
+    throw new ProviderError('Path traversal detected in fileUrl: ".." and "\\" are not permitted', 400, false);
+  }
+
+  const allowedNs = allowUploadsNamespace
+    ? /^(properties|user_documents|uploads)\//
+    : /^(properties|user_documents)\//;
+  if (!allowedNs.test(normalized)) {
+    throw new ProviderError(
+      'Invalid storage object namespace: only properties and user_documents are permitted',
+      400,
+      false
+    );
+  }
+
+  if (isAdmin) return;
+
+  // 1. Private user documents: user_documents/{userId}/...
+  const userDocMatch = normalized.match(/^user_documents\/([^/]+)\//);
+  if (userDocMatch) {
+    if (!callerUid || userDocMatch[1] !== callerUid) {
+      throw new ProviderError("Unauthorized: You cannot attach another user's private documents", 403, false);
+    }
+    return;
+  }
+
+  // 2. Private user uploads: uploads/{userId}/...
+  const uploadsMatch = normalized.match(/^uploads\/([^/]+)\//);
+  if (uploadsMatch) {
+    if (!callerUid || uploadsMatch[1] !== callerUid) {
+      throw new ProviderError("Unauthorized: You cannot attach another user's private uploads", 403, false);
+    }
+    return;
+  }
+
+  // 3. Private 3D raw captures: properties/{propertyOrOwner}/3d/raw/...
+  const raw3dMatch = normalized.match(/^properties\/([^/]+)\/3d\/raw\//);
+  if (raw3dMatch) {
+    const scopeId = raw3dMatch[1];
+    if (!callerUid || (scopeId !== callerUid && !(await isPropertyOwnerInNeon(scopeId, callerUid)))) {
+      throw new ProviderError('Unauthorized: You cannot attach private raw 3D capture assets', 403, false);
+    }
+    return;
+  }
+
+  // 4. Confidential property namespaces: properties/{ownerOrProp}/(legal|private|confidential|contracts|deeds)/...
+  const confidentialDocMatch = normalized.match(
+    /^properties\/([^/]+)\/(legal|private|confidential|contracts|deeds)\//
+  );
+  if (confidentialDocMatch) {
+    const scopeId = confidentialDocMatch[1];
+    if (!callerUid || (scopeId !== callerUid && !(await isPropertyOwnerInNeon(scopeId, callerUid)))) {
+      if (confidentialDocMatch[2] === 'legal') {
+        throw new ProviderError("Unauthorized: You cannot attach another user's legal documents", 403, false);
+      }
+      throw new ProviderError(
+        `Unauthorized: You cannot attach confidential property documents (${confidentialDocMatch[2]})`,
+        403,
+        false
+      );
+    }
+    return;
+  }
+
+  // 5. Staged AI brochures: properties/{ownerUid}/ai-...
+  const stagedAiMatch = normalized.match(/^properties\/([^/]+)\/ai-[^/]+$/);
+  if (stagedAiMatch) {
+    const scopeId = stagedAiMatch[1];
+    if (!callerUid || (scopeId !== callerUid && !(await isPropertyOwnerInNeon(scopeId, callerUid)))) {
+      throw new ProviderError("Unauthorized: You cannot attach another user's staged AI files", 403, false);
+    }
+  }
+}
+
+type FetchTarget =
+  | { kind: 'http'; url: URL }
+  | { kind: 'neon_s3_direct'; key: string };
+
+async function resolveFetchTarget(
+  raw: string,
+  callerUid?: string,
+  isAdmin?: boolean
+): Promise<FetchTarget> {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ProviderError('`fileUrl.url` is not a valid URL', 400);
+  }
+  const trimmed = raw.trim();
+
+  // 1. Relative Neon Storage proxy URL (`/api/storage?action=file&path=...`)
+  if (trimmed.startsWith('/api/storage')) {
+    let relUrl: URL;
+    try {
+      relUrl = new URL(trimmed, 'https://hettety.vercel.app');
+    } catch {
+      throw new ProviderError('`fileUrl.url` is not a valid URL', 400);
+    }
+    if (relUrl.pathname !== '/api/storage' || relUrl.searchParams.get('action') !== 'file') {
+      throw new ProviderError('Invalid /api/storage file URL', 400);
+    }
+    const rawPath = relUrl.searchParams.get('path') || '';
+    if (!rawPath || rawPath.includes('..') || rawPath.includes('\\')) {
+      throw new ProviderError('Path traversal detected in fileUrl: ".." and "\\" are not permitted', 400, false);
+    }
+    const key = sanitizeStorageKey(rawPath);
+    await assertObjectNamespaceAndOwnership(key, callerUid, isAdmin, true);
+    return { kind: 'neon_s3_direct', key };
+  }
+
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(trimmed);
   } catch {
     throw new ProviderError('`fileUrl.url` is not a valid URL', 400);
   }
-  if (url.protocol !== 'https:') throw new ProviderError('`fileUrl.url` must be https', 400);
-  if (url.hostname !== STORAGE_HOST) {
-    throw new ProviderError(`Only ${STORAGE_HOST} files can be fetched`, 400);
-  }
-  // When the bucket is configured, pin to it as well — otherwise any public
-  // Firebase file in the world would be fetchable through this function.
-  // In production, fallback to the project's official bucket if not explicitly passed in env.
-  const bucket = process.env.STORAGE_BUCKET || (process.env.NODE_ENV === 'production' ? 'gen-lang-client-0748002195.firebasestorage.app' : undefined);
-  if (bucket && !url.pathname.startsWith(`/v0/b/${bucket}/`)) {
-    throw new ProviderError('That file is not in this project\'s storage bucket', 400);
+
+  const hostLower = url.hostname.toLowerCase();
+  const allowedAppHosts = getAllowedAppOrigins();
+
+  // 2. Absolute app-origin `/api/storage?action=file&path=...`
+  if (
+    url.pathname === '/api/storage' &&
+    url.searchParams.get('action') === 'file' &&
+    allowedAppHosts.has(hostLower)
+  ) {
+    const isLocal = hostLower === 'localhost' || hostLower === '127.0.0.1';
+    if (url.protocol !== 'https:' && !(isLocal && url.protocol === 'http:')) {
+      throw new ProviderError('`fileUrl.url` must be https', 400);
+    }
+    const rawPath = url.searchParams.get('path') || '';
+    if (!rawPath || rawPath.includes('..') || rawPath.includes('\\')) {
+      throw new ProviderError('Path traversal detected in fileUrl: ".." and "\\" are not permitted', 400, false);
+    }
+    const key = sanitizeStorageKey(rawPath);
+    await assertObjectNamespaceAndOwnership(key, callerUid, isAdmin, true);
+    return { kind: 'neon_s3_direct', key };
   }
 
-  // Verify storage object namespace: only /properties/ and /user_documents/ are allowed
+  if (url.protocol !== 'https:') {
+    throw new ProviderError('`fileUrl.url` must be https', 400);
+  }
+
+  // 3. Configured Neon Object Storage S3 endpoint URL
+  const s3Endpoint = getNeonStorageEndpoint();
+  if (isNeonStorageConfigured() && s3Endpoint) {
+    try {
+      const s3Host = new URL(s3Endpoint).hostname.toLowerCase();
+      const bucket = getNeonStorageBucket();
+      if (hostLower === s3Host && url.pathname.startsWith(`/${bucket}/`)) {
+        const decodedPath = decodeURIComponent(url.pathname);
+        if (decodedPath.includes('..') || url.pathname.includes('..') || decodedPath.includes('\\')) {
+          throw new ProviderError('Path traversal detected in fileUrl: ".." and "\\" are not permitted', 400, false);
+        }
+        const key = sanitizeStorageKey(decodedPath.slice(bucket.length + 2));
+        await assertObjectNamespaceAndOwnership(key, callerUid, isAdmin, true);
+        return { kind: 'http', url };
+      }
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+    }
+  }
+
+  // 4. Official Firebase Storage URL
+  if (hostLower !== STORAGE_HOST) {
+    throw new ProviderError(`Only ${STORAGE_HOST} files can be fetched`, 400);
+  }
+
+  // Pin to configured Firebase Storage bucket when set (or production official bucket)
+  const bucket =
+    process.env.STORAGE_BUCKET ||
+    (process.env.NODE_ENV === 'production' ? 'gen-lang-client-0748002195.firebasestorage.app' : undefined);
+  if (bucket && !url.pathname.startsWith(`/v0/b/${bucket}/`)) {
+    throw new ProviderError("That file is not in this project's storage bucket", 400);
+  }
+
   const decodedPath = decodeURIComponent(url.pathname);
   if (decodedPath.includes('..') || url.pathname.includes('..') || decodedPath.includes('\\')) {
     throw new ProviderError('Path traversal detected in fileUrl: ".." and "\\" are not permitted', 400, false);
   }
-  if (!/\/o\/(properties|user_documents)\//.test(decodedPath)) {
-    throw new ProviderError('Invalid storage object namespace: only properties and user_documents are permitted', 400, false);
+
+  const objMarkerIdx = decodedPath.indexOf('/o/');
+  if (objMarkerIdx === -1) {
+    throw new ProviderError(
+      'Invalid storage object namespace: only properties and user_documents are permitted',
+      400,
+      false
+    );
   }
+  const objectPath = decodedPath.slice(objMarkerIdx + 3);
+  await assertObjectNamespaceAndOwnership(objectPath, callerUid, isAdmin, false);
 
-  // Explicit Namespace Policy & Ownership Verification for private/confidential paths
-  if (!isAdmin) {
-    // 1. Private user documents: /v0/b/.../o/user_documents/{userId}/...
-    const userDocMatch = decodedPath.match(/\/o\/user_documents\/([^/]+)/);
-    if (userDocMatch) {
-      if (!callerUid || userDocMatch[1] !== callerUid) {
-        throw new ProviderError('Unauthorized: You cannot attach another user\'s private documents', 403, false);
-      }
-    }
-
-    // 2. Private 3D raw captures: /v0/b/.../o/properties/{propertyId}/3d/raw/...
-    const raw3dMatch = decodedPath.match(/\/o\/properties\/([^/]+)\/3d\/raw\//);
-    if (raw3dMatch) {
-      if (!callerUid || raw3dMatch[1] !== callerUid) {
-        throw new ProviderError('Unauthorized: You cannot attach private raw 3D capture assets', 403, false);
-      }
-    }
-
-    // 3. Confidential property namespaces: /v0/b/.../o/properties/{ownerUid}/(legal|private|confidential|contracts|deeds)/...
-    const confidentialDocMatch = decodedPath.match(/\/o\/properties\/([^/]+)\/(legal|private|confidential|contracts|deeds)\//);
-    if (confidentialDocMatch) {
-      if (!callerUid || confidentialDocMatch[1] !== callerUid) {
-        if (confidentialDocMatch[2] === 'legal') {
-          throw new ProviderError('Unauthorized: You cannot attach another user\'s legal documents', 403, false);
-        }
-        throw new ProviderError(`Unauthorized: You cannot attach confidential property documents (${confidentialDocMatch[2]})`, 403, false);
-      }
-    }
-  }
-
-  return url;
+  return { kind: 'http', url };
 }
 
 function verifyFileSignature(buf: Buffer, mimeType: string) {
@@ -186,25 +364,36 @@ async function readStreamWithLimit(
   return buf;
 }
 
-async function fetchAsInline(url: URL, mimeType: string, tracker?: AggregateByteTracker) {
+async function fetchAsInline(target: FetchTarget, mimeType: string, tracker?: AggregateByteTracker) {
   if (!ALLOWED_MIME_TYPES.has(mimeType)) {
     throw new ProviderError(`Unsupported file mimeType "${mimeType}"`, 400, false);
   }
 
   let res: any;
-  try {
-    res = await fetch(url.toString(), {
-      redirect: 'error',
-      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15000) : undefined,
-    });
-  } catch (fetchErr: any) {
-    if (fetchErr?.name === 'TimeoutError') {
-      throw new ProviderError('File download timed out after 15 seconds', 504, true);
+  if (target.kind === 'neon_s3_direct') {
+    if (!isNeonStorageConfigured()) {
+      throw new ProviderError('Neon Object Storage is not configured to read staged file', 503, false);
     }
-    if (fetchErr?.message?.includes('redirect') || fetchErr?.name === 'TypeError') {
-      throw new ProviderError('Refusing unexpected redirect on storage download URL', 400, false);
+    try {
+      res = await getNeonObjectForFetch(target.key);
+    } catch (s3Err: any) {
+      throw new ProviderError(`Could not read the uploaded file (${s3Err?.message || 'storage error'})`, 400, false);
     }
-    throw new ProviderError(`Could not fetch file: ${fetchErr?.message || fetchErr}`, 400, false);
+  } else {
+    try {
+      res = await fetch(target.url.toString(), {
+        redirect: 'error',
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15000) : undefined,
+      });
+    } catch (fetchErr: any) {
+      if (fetchErr?.name === 'TimeoutError') {
+        throw new ProviderError('File download timed out after 15 seconds', 504, true);
+      }
+      if (fetchErr?.message?.includes('redirect') || fetchErr?.name === 'TypeError') {
+        throw new ProviderError('Refusing unexpected redirect on storage download URL', 400, false);
+      }
+      throw new ProviderError(`Could not fetch file: ${fetchErr?.message || fetchErr}`, 400, false);
+    }
   }
 
   if (!res.ok) {
@@ -246,7 +435,11 @@ export async function resolveFileUrls(
   if (fileParts.length === 0) return contents;
 
   if (fileParts.length > MAX_FILE_ATTACHMENTS) {
-    throw new ProviderError(`Too many file attachments (maximum ${MAX_FILE_ATTACHMENTS} permitted per AI request)`, 400, false);
+    throw new ProviderError(
+      `Too many file attachments (maximum ${MAX_FILE_ATTACHMENTS} permitted per AI request)`,
+      400,
+      false
+    );
   }
 
   const tracker = new AggregateByteTracker(MAX_AGGREGATE_FETCH_BYTES);
@@ -261,8 +454,8 @@ export async function resolveFileUrls(
           if (typeof mimeType !== 'string' || !mimeType) {
             throw new ProviderError('`fileUrl.mimeType` is required', 400);
           }
-          const inlinePart = await fetchAsInline(assertFetchable(url, callerUid, isAdmin), mimeType, tracker);
-          return inlinePart;
+          const target = await resolveFetchTarget(url, callerUid, isAdmin);
+          return fetchAsInline(target, mimeType, tracker);
         })
       ),
     }))

@@ -16,7 +16,7 @@ import type { AdminRole, ResetPropertiesResult } from '../../core/domain/entitie
 
 export const NEON_TOKEN_STORAGE_KEY = 'hettety_neon_token';
 export const NEON_USER_STORAGE_KEY = 'hettety_neon_user';
-export const NEON_LOCAL_TABLE_PREFIX = 'hettety_neon_local_';
+const NEON_LOCAL_TABLE_PREFIX = 'hettety_neon_local_';
 const NEON_LOCAL_FILES_KEY = 'hettety_neon_local_files';
 
 const SAFE_COLLECTION_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -208,7 +208,7 @@ function getNestedFieldValue(obj: Record<string, unknown>, fieldPath: string): u
   }, obj);
 }
 
-export function matchesFilters(record: Record<string, unknown>, filters?: QueryFilter[]): boolean {
+function matchesFilters(record: Record<string, unknown>, filters?: QueryFilter[]): boolean {
   if (!filters || filters.length === 0) return true;
   for (const f of filters) {
     const fieldVal = getNestedFieldValue(record, f.field);
@@ -790,7 +790,7 @@ export class NeonClient {
       id: candidateId,
     };
 
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       const outcome = await this.requestJson<Record<string, unknown>>('/api/db', {
         method: 'POST',
         body: {
@@ -816,6 +816,10 @@ export class NeonClient {
       }
     }
 
+    if (this.isLiveDeployedOrigin()) {
+      throw new NeonApiError('Database create could not be persisted to remote backend.', 503, 'neon/unavailable', true);
+    }
+
     const saved = this.upsertLocalDocument<T>(safeName, candidateId, payloadRecord, false);
     this.bus.emitCollection(safeName);
     return saved;
@@ -831,7 +835,7 @@ export class NeonClient {
     const safeId = assertSafeDocumentId(id);
     const cleanData = stripUndefinedDeep({ ...data, id: safeId });
 
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       const outcome = await this.requestJson<Record<string, unknown>>('/api/db', {
         method: 'PUT',
         body: {
@@ -885,6 +889,10 @@ export class NeonClient {
       }
     }
 
+    if (this.isLiveDeployedOrigin()) {
+      throw new NeonApiError('Database write could not be persisted to remote backend.', 503, 'neon/unavailable', true);
+    }
+
     const saved = this.upsertLocalDocument<T>(safeName, safeId, cleanData, merge);
     this.bus.emitCollection(safeName);
     return saved;
@@ -900,7 +908,7 @@ export class NeonClient {
     const cleanPatch = stripUndefinedDeep({ ...patch });
     delete cleanPatch.id;
 
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       const outcome = await this.requestJson<Record<string, unknown>>('/api/db', {
         method: 'PATCH',
         body: {
@@ -919,6 +927,10 @@ export class NeonClient {
       }
     }
 
+    if (this.isLiveDeployedOrigin()) {
+      throw new NeonApiError('Database update could not be persisted to remote backend.', 503, 'neon/unavailable', true);
+    }
+
     this.upsertLocalDocument(safeName, safeId, cleanPatch, true);
     this.bus.emitCollection(safeName);
   }
@@ -927,7 +939,7 @@ export class NeonClient {
     const safeName = assertSafeCollectionName(name);
     const safeId = assertSafeDocumentId(id);
 
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       const params = new URLSearchParams({ table: safeName, id: safeId });
       const outcome = await this.requestJson<Record<string, unknown>>(`/api/db?${params.toString()}`, {
         method: 'DELETE',
@@ -939,6 +951,10 @@ export class NeonClient {
         this.bus.emitCollection(safeName);
         return;
       }
+    }
+
+    if (this.isLiveDeployedOrigin()) {
+      throw new NeonApiError('Database delete could not be executed on remote backend.', 503, 'neon/unavailable', true);
     }
 
     this.removeLocalDocument(safeName, safeId);
@@ -957,7 +973,7 @@ export class NeonClient {
 
     const touchedCollections = new Set(normalizedOps.map((op) => op.collection));
 
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       // Execute batch sequentially through `/api/db` so partial validation errors surface cleanly
       for (const op of normalizedOps) {
         if (op.type === 'delete') {
@@ -1072,7 +1088,7 @@ export class NeonClient {
   async uploadFile(
     path: string,
     file: Blob | File | Uint8Array | ArrayBuffer,
-    metadata?: { contentType?: string; allowLocalFallback?: boolean }
+    metadata?: { contentType?: string; allowLocalFallback?: boolean; propertyId?: string }
   ): Promise<NeonUploadResult> {
     const safePath = sanitizeStoragePath(path);
     const contentType =
@@ -1080,6 +1096,10 @@ export class NeonClient {
       (file instanceof Blob && file.type ? file.type : 'application/octet-stream');
     const blob = toBlob(file, contentType);
     const allowLocalFallback = metadata?.allowLocalFallback !== false;
+    const propertyId =
+      typeof metadata?.propertyId === 'string' && metadata.propertyId.trim()
+        ? metadata.propertyId.trim()
+        : undefined;
 
     // 1. Attempt Native Neon Object Storage (presigned PUT, or server-proxied /api/storage upload if bucket CORS blocks browser PUT)
     if (this.directUploadSupported !== false && typeof fetch === 'function') {
@@ -1095,6 +1115,7 @@ export class NeonClient {
               path: safePath,
               contentType,
               sizeBytes: blob.size,
+              ...(propertyId ? { propertyId } : {}),
             }),
             signal: controller?.signal,
           });
@@ -1141,6 +1162,7 @@ export class NeonClient {
                     path: safePath,
                     contentType,
                     dataBase64: dataUrl,
+                    ...(propertyId ? { propertyId } : {}),
                   }),
                 });
                 if (proxyRes.ok) {
@@ -1162,7 +1184,7 @@ export class NeonClient {
                 }
               }
             }
-          } else if (presignRes.status === 400 || presignRes.status === 404 || presignRes.status === 405 || presignRes.status === 503) {
+          } else if (presignRes.status === 404 || presignRes.status === 405 || presignRes.status === 503) {
             this.directUploadSupported = false;
           }
         } finally {
@@ -1258,7 +1280,7 @@ export class NeonClient {
       this.writeLocalFilesMap(map);
     }
 
-    if (this.directUploadSupported === true && typeof fetch === 'function') {
+    if (this.directUploadSupported !== false && typeof fetch === 'function') {
       try {
         await fetch(`${this.baseUrl}/api/storage?action=delete`, {
           method: 'POST',
@@ -1303,12 +1325,12 @@ export class NeonClient {
   }
 
   async resetPropertiesKeepUsers(): Promise<ResetPropertiesResult> {
-    if (!this.isInFallbackCooldown()) {
+    if (this.isLiveDeployedOrigin() || !this.isInFallbackCooldown()) {
       const outcome = await this.requestJson<Partial<ResetPropertiesResult>>(
         '/api/admin?action=reset-properties-keep-users',
         {
           method: 'POST',
-          body: { action: 'reset-properties-keep-users', confirm: true },
+          body: { action: 'reset-properties-keep-users', confirm: true, confirmation: 'RESET' },
           allowFallbackOnUnavailable: true,
         }
       );
@@ -1328,6 +1350,10 @@ export class NeonClient {
             'All property listings cleared from Neon Postgres while preserving all user accounts.',
         };
       }
+    }
+
+    if (this.isLiveDeployedOrigin()) {
+      throw new NeonApiError('Property reset could not be executed on remote backend.', 503, 'neon/unavailable', true);
     }
 
     const existingProperties = this.readLocalCollection('properties');

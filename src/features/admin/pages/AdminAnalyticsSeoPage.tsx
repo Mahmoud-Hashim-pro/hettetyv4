@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { MarketAnalyticsDashboard } from '../../../components/analytics/MarketAnalyticsDashboard';
 import { PlatformSecurityCenter } from '../../../components/operations/PlatformSecurityCenter';
+import { buildPageSeoMetadata } from '../../../infrastructure/seo/SeoManager';
 import { Property, SeoAuditCheckItem, SeoAuditReport } from '../types';
 
 export interface AdminAnalyticsSeoPageProps {
@@ -38,7 +39,7 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: title.length >= 20 && title.length <= 70 ? 'pass' : title.length > 0 ? 'warn' : 'fail',
         points: title.length >= 20 && title.length <= 70 ? 15 : title.length > 0 ? 10 : 0,
         maxPoints: 15,
-        currentValue: title || '(missing)',
+        currentValue: title || (isRtl ? '(مفقود)' : '(missing)'),
         recommendationEn: 'Keep title between 20–70 characters including primary Egyptian real estate keywords.',
         recommendationAr: 'اجعل العنوان بين 20 و70 حرفاً متضمناً الكلمات المفتاحية للعقارات في مصر.',
       });
@@ -51,7 +52,11 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: metaDesc.length >= 70 && metaDesc.length <= 165 ? 'pass' : metaDesc.length > 0 ? 'warn' : 'fail',
         points: metaDesc.length >= 70 && metaDesc.length <= 165 ? 15 : metaDesc.length > 0 ? 10 : 0,
         maxPoints: 15,
-        currentValue: metaDesc ? `${metaDesc.slice(0, 90)}${metaDesc.length > 90 ? '…' : ''}` : '(missing)',
+        currentValue: metaDesc
+          ? `${metaDesc.slice(0, 90)}${metaDesc.length > 90 ? '…' : ''}`
+          : isRtl
+          ? '(مفقود)'
+          : '(missing)',
         recommendationEn: 'Aim for 120–160 compelling characters summarizing verified listings & 3D tours.',
         recommendationAr: 'اكتب وصفاً بين 120 و160 حرفاً يشرح ميزة الجولات ثلاثية الأبعاد والتوثيق.',
       });
@@ -64,7 +69,7 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: canonical ? 'pass' : 'warn',
         points: canonical ? 15 : 5,
         maxPoints: 15,
-        currentValue: canonical || '(not set in current shell)',
+        currentValue: canonical || (isRtl ? '(غير مضبوط في الشاشة الحالية)' : '(not set in current shell)'),
         recommendationEn: 'Ensure every public listing route sets an absolute <link rel="canonical"> URL.',
         recommendationAr: 'تأكد من تعيين رابط Canonical مطلق لكل صفحة عقار لمنع تكرار الفهرسة.',
       });
@@ -80,7 +85,9 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: ogCount === 3 ? 'pass' : ogCount > 0 ? 'warn' : 'fail',
         points: ogCount * 5,
         maxPoints: 15,
-        currentValue: `${ogCount}/3 OpenGraph tags detected`,
+        currentValue: isRtl
+          ? `تم اكتشاف ${ogCount}/3 من وسوم OpenGraph`
+          : `${ogCount}/3 OpenGraph tags detected`,
         recommendationEn: 'Include og:title, og:description, and high-res og:image for WhatsApp & social previews.',
         recommendationAr: 'أضف og:title وog:description وog:image عالية الدقة لتحسين مشاركة الروابط على واتساب.',
       });
@@ -93,7 +100,9 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: jsonLdScripts.length > 0 ? 'pass' : 'warn',
         points: jsonLdScripts.length > 0 ? 15 : 5,
         maxPoints: 15,
-        currentValue: `${jsonLdScripts.length} JSON-LD script block(s)`,
+        currentValue: isRtl
+          ? `${jsonLdScripts.length} كتلة JSON-LD`
+          : `${jsonLdScripts.length} JSON-LD script block(s)`,
         recommendationEn: 'Inject Organization, RealEstateListing, and BreadcrumbList JSON-LD schemas on public pages.',
         recommendationAr: 'أدرج مخططات RealEstateListing وOrganization وBreadcrumbList لنتائج بحث غنية في جوجل.',
       });
@@ -107,28 +116,61 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
         status: htmlLang && htmlDir ? 'pass' : htmlLang || htmlDir ? 'warn' : 'fail',
         points: htmlLang && htmlDir ? 15 : htmlLang || htmlDir ? 10 : 0,
         maxPoints: 15,
-        currentValue: `lang="${htmlLang || 'unset'}", dir="${htmlDir || 'unset'}"`,
+        currentValue: `lang="${htmlLang || (isRtl ? 'غير محدد' : 'unset')}", dir="${htmlDir || (isRtl ? 'غير محدد' : 'unset')}"`,
         recommendationEn: 'Keep <html lang="ar" dir="rtl"> and <html lang="en" dir="ltr"> synced with active language.',
         recommendationAr: 'حافظ على تزامن lang وdir مع اللغة المختارة لدعم فهرسة البحث العربي والإنجليزي.',
       });
     }
 
+    // Public route metadata contract audit across public pages via SeoManager
+    const publicSample = properties.find((p) => (p.listingState || 'Live') === 'Live');
+    const auditedRoutes = [
+      buildPageSeoMetadata('home', { isRtl }),
+      buildPageSeoMetadata('listings', { isRtl }),
+      ...(publicSample ? [buildPageSeoMetadata('property', { isRtl, property: publicSample })] : []),
+      buildPageSeoMetadata('about', { isRtl }),
+      buildPageSeoMetadata('contact', { isRtl }),
+    ];
+    const validRoutesCount = auditedRoutes.filter(
+      (meta) =>
+        Boolean(meta.title && meta.description && meta.canonicalPath && meta.ogImage && !meta.noIndex)
+    ).length;
+    checks.push({
+      id: 'public_routes',
+      labelEn: 'Public Route SEO Metadata Templates (Home, Listings, Property, About)',
+      labelAr: 'جاهزية بيانات SEO للصفحات العامة (الرئيسية، العقارات، التفاصيل)',
+      status: validRoutesCount === auditedRoutes.length ? 'pass' : 'warn',
+      points: Math.round((validRoutesCount / Math.max(1, auditedRoutes.length)) * 10),
+      maxPoints: 10,
+      currentValue: isRtl
+        ? `${validRoutesCount}/${auditedRoutes.length} مسارات عامة مكتملة البيانات`
+        : `${validRoutesCount}/${auditedRoutes.length} public route contracts valid`,
+      recommendationEn: 'Ensure all public landing and listing routes emit title, description, canonical, and JSON-LD.',
+      recommendationAr: 'تأكد من تولد العنوان والوصف والرابط الأساسي وJSON-LD لكل المسارات العامة.',
+    });
+
     // Async robots.txt check
     let robotsOk = false;
-    let robotsNote = 'Unavailable in local harness';
+    let robotsNote = isRtl ? 'غير متاح في بيئة التشغيل المحلية' : 'Unavailable in local harness';
     try {
       if (typeof fetch === 'function') {
         const res = await fetch('/robots.txt');
         if (res.ok) {
           const text = await res.text();
           robotsOk = /user-agent/i.test(text);
-          robotsNote = robotsOk ? 'HTTP 200 • Valid User-agent directive' : 'HTTP 200 • Missing User-agent rules';
+          robotsNote = robotsOk
+            ? isRtl
+              ? 'HTTP 200 • توجيهات User-agent صالحة'
+              : 'HTTP 200 • Valid User-agent directive'
+            : isRtl
+            ? 'HTTP 200 • تنقصه قواعد User-agent'
+            : 'HTTP 200 • Missing User-agent rules';
         } else {
           robotsNote = `HTTP ${res.status}`;
         }
       }
     } catch {
-      robotsNote = 'Probe skipped (offline/test runtime)';
+      robotsNote = isRtl ? 'تم تخطي الفحص (وضع عدم الاتصال/الاختبار)' : 'Probe skipped (offline/test runtime)';
     }
 
     checks.push({
@@ -153,7 +195,7 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
       auditedAt: new Date().toISOString(),
     });
     setAuditing(false);
-  }, []);
+  }, [isRtl, properties]);
 
   useEffect(() => {
     runLiveSeoAudit();
@@ -267,7 +309,7 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
                 <span className="text-3xl font-black font-mono text-slate-900 dark:text-white">
                   {scorePct}
                 </span>
-                <span className="text-[11px] font-bold text-slate-400">/ 100</span>
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">/ 100</span>
               </div>
             </div>
 
@@ -284,9 +326,9 @@ export const AdminAnalyticsSeoPage: React.FC<AdminAnalyticsSeoPageProps> = ({
 
           {/* Checks Breakdown */}
           <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-xs space-y-3">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-2">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-2">
               {isRtl ? 'تفاصيل فحص محركات البحث والبيانات المهيكلة' : 'Structured Data & Crawler Audit Checks'}
-            </h3>
+            </h2>
             {seoReport?.checks.map((item) => (
               <div
                 key={item.id}

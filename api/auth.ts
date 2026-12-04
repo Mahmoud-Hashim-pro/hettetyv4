@@ -12,10 +12,8 @@ import {
   ensureNeonSchema,
   writeAuditLog,
   devMemoryStore,
-  DEFAULT_SYSTEM_SETTINGS,
 } from './_lib/neon.js';
 import {
-  SUPER_ADMIN_EMAILS,
   SELF_REGISTER_ROLES,
   normalizeEmail,
   isSuperAdminEmail,
@@ -27,58 +25,17 @@ import {
   extractBearerToken,
   verifyAuthHeaderAsync,
   getQueryParams,
-  getJsonBody,
   getGoogleClientId,
   getGoogleClientSecret,
   isGoogleOAuthConfigured,
   signOAuthState,
   verifyOAuthState,
 } from './_lib/auth.js';
+import { mapUserRowToDomain } from './_lib/mappers.js';
+import { EMAIL_REGEX, validateHttpUrl, parseJsonBodyStrict } from './_lib/validation.js';
+import { isPublicRegistrationEnabled } from './_lib/systemSettingsRepo.js';
 
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function sanitizeUserRow(row: Record<string, any>): UserAccountRecord {
-  const email = normalizeEmail(row.email || '');
-  const role = resolveEffectiveRole(email, row.role);
-  return {
-    id: String(row.id),
-    uid: String(row.id),
-    email,
-    name: String(row.name || email.split('@')[0] || 'User'),
-    phone: row.phone ? String(row.phone) : '',
-    role,
-    kycStatus: (row.kyc_status || row.kycStatus || 'unverified') as UserAccountRecord['kycStatus'],
-    isSuspended: Boolean(row.is_suspended ?? row.isSuspended ?? false),
-    avatarUrl: row.avatar_url || row.avatarUrl || undefined,
-    preferences: String(row.preferences || ''),
-    createdAt: row.created_at
-      ? new Date(row.created_at).toISOString()
-      : row.createdAt || new Date().toISOString(),
-    lastLoginAt: row.last_login_at
-      ? new Date(row.last_login_at).toISOString()
-      : row.lastLoginAt || new Date().toISOString(),
-  };
-}
-
-async function isPublicRegistrationEnabled(): Promise<boolean> {
-  if (isNeonConfigured()) {
-    try {
-      await ensureNeonSchema();
-      const sql = getNeonSql();
-      const rows = (await sql`
-        SELECT value FROM system_settings WHERE setting_key = 'platform_config' LIMIT 1
-      `) as Record<string, any>[];
-      const val = rows[0]?.value;
-      if (val && typeof val.allowPublicRegistration === 'boolean') {
-        return val.allowPublicRegistration;
-      }
-    } catch {
-      return DEFAULT_SYSTEM_SETTINGS.allowPublicRegistration;
-    }
-  }
-  return devMemoryStore.settings.allowPublicRegistration;
-}
 
 async function createSessionForUser(user: UserAccountRecord): Promise<{ token: string; sid: string }> {
   const sid = `ses_${crypto.randomUUID()}`;
@@ -135,7 +92,30 @@ async function findUserById(id: string): Promise<Record<string, any> | null> {
   return devMemoryStore.users.get(id) || null;
 }
 
+function getAllowedOriginHosts(): Set<string> {
+  const hosts = new Set<string>(['localhost', '127.0.0.1', 'hettety.vercel.app']);
+  const envOrigins = [
+    process.env.APP_URL,
+    process.env.VERCEL_URL,
+    ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
+  ];
+  for (const entry of envOrigins) {
+    if (!entry || !entry.trim()) continue;
+    const raw = entry.trim();
+    try {
+      const parsed = new URL(raw.includes('://') ? raw : `https://${raw}`);
+      if (parsed.hostname) {
+        hosts.add(parsed.hostname.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed env origin
+    }
+  }
+  return hosts;
+}
+
 function resolveAppOrigin(req: any, requestedOrigin?: string): string {
+  const allowedHosts = getAllowedOriginHosts();
   const candidates: string[] = [];
   if (typeof requestedOrigin === 'string' && requestedOrigin.trim()) {
     candidates.push(requestedOrigin.trim());
@@ -160,13 +140,7 @@ function resolveAppOrigin(req: any, requestedOrigin?: string): string {
       const parsed = new URL(raw);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       const host = parsed.hostname.toLowerCase();
-      const allowedHost =
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === 'hettety.vercel.app' ||
-        host.endsWith('.vercel.app') ||
-        (process.env.APP_URL && new URL(process.env.APP_URL).hostname.toLowerCase() === host);
-      if (allowedHost) {
+      if (allowedHosts.has(host)) {
         return parsed.origin;
       }
     } catch {
@@ -192,7 +166,11 @@ export default async function handler(req: any, res: any) {
   }
 
   const query = getQueryParams(req);
-  const body = getJsonBody(req);
+  const parsedBody = parseJsonBodyStrict(req);
+  if (!parsedBody.ok) {
+    return res.status(400).json({ error: parsedBody.error });
+  }
+  const body = parsedBody.data;
 
   // Google OAuth 2.0 callback check (before production DATABASE_URL gate so error redirects still work cleanly)
   if (req.method === 'GET' && !query.action && (query.code || query.error)) {
@@ -250,10 +228,7 @@ export default async function handler(req: any, res: any) {
         String(profile.name || cleanEmail.split('@')[0] || 'User')
           .trim()
           .slice(0, 120) || 'User';
-      const avatarUrl =
-        typeof profile.picture === 'string' && profile.picture.startsWith('http')
-          ? profile.picture.slice(0, 500)
-          : null;
+      const avatarUrl = validateHttpUrl(profile.picture, 500);
 
       const existing = await findUserByEmail(cleanEmail);
       if (existing?.is_suspended) {
@@ -307,6 +282,10 @@ export default async function handler(req: any, res: any) {
           devMemoryStore.users.set(existing.id, existing);
           savedRow = existing;
         } else {
+          const canRegister = await isPublicRegistrationEnabled();
+          if (!canRegister && !isSuperAdminEmail(cleanEmail)) {
+            return sendRedirect(res, `${origin}/#${mode}?auth_error=registration_disabled`);
+          }
           const newId = `usr_${crypto.randomUUID()}`;
           savedRow = {
             id: newId,
@@ -326,7 +305,7 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      const sanitized = sanitizeUserRow(savedRow);
+      const sanitized = mapUserRowToDomain(savedRow);
       const { token } = await createSessionForUser(sanitized);
 
       await writeAuditLog({
@@ -441,6 +420,14 @@ export default async function handler(req: any, res: any) {
         : 'buyer';
       const effectiveRole = resolveEffectiveRole(email, safeRequestedRole);
 
+      let registerAvatarUrl: string | null = null;
+      if (body.avatarUrl !== undefined && body.avatarUrl !== null && String(body.avatarUrl).trim() !== '') {
+        registerAvatarUrl = validateHttpUrl(body.avatarUrl, 500);
+        if (!registerAvatarUrl) {
+          return res.status(400).json({ error: 'INVALID_AVATAR_URL: Avatar URL must start with http:// or https://.' });
+        }
+      }
+
       const userId = `usr_${crypto.randomUUID()}`;
       const passwordHash = hashPassword(password);
       const nowIso = new Date().toISOString();
@@ -456,7 +443,7 @@ export default async function handler(req: any, res: any) {
           )
           VALUES (
             ${userId}, ${email}, ${passwordHash}, ${name}, ${phone}, ${effectiveRole},
-            'unverified', FALSE, ${body.avatarUrl ? String(body.avatarUrl).slice(0, 500) : null},
+            'unverified', FALSE, ${registerAvatarUrl},
             '', ${nowIso}::timestamptz, ${nowIso}::timestamptz
           )
           RETURNING *
@@ -472,7 +459,7 @@ export default async function handler(req: any, res: any) {
           role: effectiveRole,
           kyc_status: 'unverified',
           is_suspended: false,
-          avatar_url: body.avatarUrl ? String(body.avatarUrl).slice(0, 500) : null,
+          avatar_url: registerAvatarUrl,
           preferences: '',
           created_at: nowIso,
           last_login_at: nowIso,
@@ -480,7 +467,7 @@ export default async function handler(req: any, res: any) {
         devMemoryStore.users.set(userId, savedRow);
       }
 
-      const sanitized = sanitizeUserRow(savedRow);
+      const sanitized = mapUserRowToDomain(savedRow);
       const { token } = await createSessionForUser(sanitized);
 
       await writeAuditLog({
@@ -537,7 +524,7 @@ export default async function handler(req: any, res: any) {
         devMemoryStore.users.set(row.id, row);
       }
 
-      const sanitized = sanitizeUserRow({ ...row, role: effectiveRole, last_login_at: nowIso });
+      const sanitized = mapUserRowToDomain({ ...row, role: effectiveRole, last_login_at: nowIso });
       const { token } = await createSessionForUser(sanitized);
 
       return res.status(200).json({ success: true, token, user: sanitized });
@@ -554,27 +541,14 @@ export default async function handler(req: any, res: any) {
 
       const row = (await findUserById(auth.uid)) || (await findUserByEmail(auth.email));
       if (!row) {
-        // Return synthesized verified profile if token is valid but row hasn't synced yet
-        return res.status(200).json({
-          success: true,
-          user: {
-            id: auth.uid,
-            uid: auth.uid,
-            email: auth.email,
-            name: auth.email.split('@')[0],
-            role: auth.role,
-            kycStatus: 'unverified',
-            isSuspended: false,
-            preferences: '',
-          } satisfies UserAccountRecord,
-        });
+        return res.status(401).json({ error: 'UNAUTHORIZED: User account no longer exists.' });
       }
 
       if (row.is_suspended) {
         return res.status(403).json({ error: 'ACCOUNT_SUSPENDED: This account has been suspended.' });
       }
 
-      return res.status(200).json({ success: true, user: sanitizeUserRow(row) });
+      return res.status(200).json({ success: true, user: mapUserRowToDomain(row) });
     }
 
     // ------------------------------------------------------------------------
@@ -614,24 +588,40 @@ export default async function handler(req: any, res: any) {
       const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : undefined;
       const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 40) : undefined;
       const preferences = typeof body.preferences === 'string' ? body.preferences.slice(0, 2000) : undefined;
-      const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl.trim().slice(0, 500) : undefined;
+      let avatarUrl: string | undefined = undefined;
+      if (body.avatarUrl !== undefined) {
+        const trimmedAvatar = body.avatarUrl === null ? '' : String(body.avatarUrl).trim();
+        if (trimmedAvatar === '') {
+          avatarUrl = '';
+        } else {
+          const validAvatar = validateHttpUrl(trimmedAvatar, 500);
+          if (!validAvatar) {
+            return res.status(400).json({ error: 'INVALID_AVATAR_URL: Avatar URL must start with http:// or https://.' });
+          }
+          avatarUrl = validAvatar;
+        }
+      }
 
       if (isNeonConfigured()) {
         await ensureNeonSchema();
         const sql = getNeonSql();
+        const clearAvatar = avatarUrl === '';
         const updated = (await sql`
           UPDATE users
           SET name = COALESCE(${name ?? null}, name),
               phone = COALESCE(${phone ?? null}, phone),
               preferences = COALESCE(${preferences ?? null}, preferences),
-              avatar_url = COALESCE(${avatarUrl ?? null}, avatar_url)
+              avatar_url = CASE
+                WHEN ${clearAvatar} THEN NULL
+                ELSE COALESCE(${clearAvatar ? null : avatarUrl ?? null}, avatar_url)
+              END
           WHERE id = ${auth.uid}
           RETURNING *
         `) as Record<string, any>[];
         if (!updated[0]) {
           return res.status(404).json({ error: 'USER_NOT_FOUND' });
         }
-        return res.status(200).json({ success: true, user: sanitizeUserRow(updated[0]) });
+        return res.status(200).json({ success: true, user: mapUserRowToDomain(updated[0]) });
       }
 
       const existing = devMemoryStore.users.get(auth.uid);
@@ -641,9 +631,9 @@ export default async function handler(req: any, res: any) {
       if (name !== undefined) existing.name = name;
       if (phone !== undefined) existing.phone = phone;
       if (preferences !== undefined) existing.preferences = preferences;
-      if (avatarUrl !== undefined) existing.avatar_url = avatarUrl;
+      if (avatarUrl !== undefined) existing.avatar_url = avatarUrl || null;
       devMemoryStore.users.set(auth.uid, existing);
-      return res.status(200).json({ success: true, user: sanitizeUserRow(existing) });
+      return res.status(200).json({ success: true, user: mapUserRowToDomain(existing) });
     }
 
     return res.status(400).json({ error: `UNKNOWN_ACTION: Unsupported auth action '${action}'.` });

@@ -26,7 +26,7 @@ export function buildProvider(name: string): Provider {
 }
 
 /** True when the request carries inline data that isn't an image (i.e. a PDF). */
-export function needsPdfSupport(req: AIRequest): boolean {
+function needsPdfSupport(req: AIRequest): boolean {
   return req.contents.some((m) =>
     m.parts.some((p) => 'inlineData' in p && !p.inlineData.mimeType.startsWith('image/'))
   );
@@ -37,7 +37,7 @@ function envFor(task: AITask | undefined, suffix: 'PROVIDER' | 'MODEL'): string 
   return process.env[`AI_TASK_${task.toUpperCase()}_${suffix}`] || undefined;
 }
 
-export interface Resolved {
+interface Resolved {
   provider: Provider;
   model: string;
   /** Set when we didn't use the first choice, so the response can say why. */
@@ -110,6 +110,6 @@ export function resolveCandidates(req: AIRequest): Resolved[] {
 }
 
 /** Backwards-compatible primary resolver returning the highest-priority valid provider+model. */
-export function resolve(req: AIRequest): Resolved {
+function resolve(req: AIRequest): Resolved {
   return resolveCandidates(req)[0];
 }

@@ -290,7 +290,7 @@ export const VerificationPage = ({
     steps={[
       {
         num: '01',
-        title: isRtl ? 'رفع نسخ المستندات في مساحتك' : 'Upload Copies to Your Vault',
+        title: isRtl ? 'رفع نسخ المستندات في مساحتك' : 'Upload Copies to Your Workspace',
         desc: isRtl
           ? 'ارفع نسخ العقود أو الأوراق في المركز القانوني لمتابعة حالتها خطوة بخطوة.'
           : 'Upload copies of contracts or supporting papers in the Legal Center to track their queue status.',

@@ -7,14 +7,14 @@ import crypto from 'crypto';
 import type { AdminRole } from '../../src/core/domain/entities.js';
 import { isNeonConfigured, getNeonSql, ensureNeonSchema, devMemoryStore } from './neon.js';
 
-export const SUPER_ADMIN_EMAILS = [
+const SUPER_ADMIN_EMAILS = [
   'abdallahahmedpilot2426@gmail.com',
   'marwaneltaweel0@gmail.com',
   'pro.mahmoud.h@gmail.com',
   'modyhashim2006@gmail.com',
 ] as const;
 
-export const VALID_ROLES: readonly AdminRole[] = [
+const VALID_ROLES: readonly AdminRole[] = [
   'super_admin',
   'admin',
   'operations',
@@ -48,11 +48,9 @@ function getJwtSecret(): string {
   if (configured) return configured;
 
   if (process.env.NODE_ENV === 'production') {
-    const seed = process.env.DATABASE_URL || process.env.WORKER_SHARED_SECRET || '';
-    if (seed) {
-      return crypto.createHash('sha256').update(`hettety-jwt::${seed}`).digest('hex');
-    }
-    console.warn('[Auth] AUTH_JWT_SECRET is not set in production; configure it in environment variables.');
+    throw new Error(
+      'CONFIGURATION_ERROR: AUTH_JWT_SECRET (or JWT_SECRET) must be configured in production.'
+    );
   }
   return DEV_JWT_FALLBACK;
 }
@@ -77,7 +75,7 @@ export function resolveEffectiveRole(email: string, storedRole?: string | null):
   return 'buyer';
 }
 
-export function computeRoleFlags(email: string, role: AdminRole): { isAdmin: boolean; isSuperAdmin: boolean } {
+function computeRoleFlags(email: string, role: AdminRole): { isAdmin: boolean; isSuperAdmin: boolean } {
   const isSuperAdmin = role === 'super_admin' || isSuperAdminEmail(email);
   const isAdmin = isSuperAdmin || role === 'admin' || role === 'operations';
   return { isAdmin, isSuperAdmin };
@@ -151,7 +149,7 @@ export function signAuthToken(
 }
 
 /** Synchronously verifies a Neon HMAC-SHA256 JWT token. Returns null if invalid or expired. */
-export function verifyAuthToken(token: string): VerifiedAuthUser | null {
+function verifyAuthToken(token: string): VerifiedAuthUser | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -207,18 +205,8 @@ export function extractBearerToken(req: any): string | null {
 }
 
 /**
- * Synchronously validates the Authorization Bearer header against Neon HMAC-SHA256 JWT.
- * Returns { uid, email, role, isAdmin, isSuperAdmin } or null.
- */
-export function verifyAuthHeader(req: any): VerifiedAuthUser | null {
-  const token = extractBearerToken(req);
-  if (!token) return null;
-  return verifyAuthToken(token);
-}
-
-/**
- * Full async authentication resolver:
- * 1. Verifies Neon HMAC-SHA256 JWT + checks session revocation & suspension in Neon/dev store.
+ * Full async authentication resolver (fail-closed):
+ * 1. Verifies Neon HMAC-SHA256 JWT + enforces BOTH valid non-revoked unexpired session row AND non-suspended existing user row.
  * 2. In NODE_ENV === 'test', accepts explicit test tokens (`test_*` / `admin-test-token`) cleanly.
  */
 export async function verifyAuthHeaderAsync(req: any): Promise<VerifiedAuthUser | null> {
@@ -241,35 +229,40 @@ export async function verifyAuthHeaderAsync(req: any): Promise<VerifiedAuthUser 
         ]);
 
         const sess = (sessionRows as Record<string, any>[])[0];
-        if (sess && (sess.revoked_at || new Date(sess.expires_at).getTime() <= Date.now())) {
+        if (!sess || sess.revoked_at || new Date(sess.expires_at).getTime() <= Date.now()) {
           return null;
         }
         const dbUser = (userRows as Record<string, any>[])[0];
-        if (dbUser) {
-          if (dbUser.is_suspended) return null;
-          const effectiveRole = resolveEffectiveRole(neonUser.email, dbUser.role);
-          const flags = computeRoleFlags(neonUser.email, effectiveRole);
-          return { ...neonUser, role: effectiveRole, ...flags };
+        if (!dbUser || dbUser.is_suspended) {
+          return null;
         }
+        const effectiveRole = resolveEffectiveRole(neonUser.email, dbUser.role);
+        const flags = computeRoleFlags(neonUser.email, effectiveRole);
+        return { ...neonUser, role: effectiveRole, ...flags };
       } catch (err) {
-        console.warn('[Auth] Neon session lookup warning:', err);
+        console.warn('[Auth] Neon session lookup failed (failing closed):', err);
+        return null;
       }
     } else {
-      const devSession = Array.from(devMemoryStore.sessions.values()).find(
-        (s) => s.tokenHash === tokenHash
-      );
-      if (devSession && (devSession.revokedAt !== null || devSession.expiresAt <= Date.now())) {
+      const devSession = neonUser.sid
+        ? devMemoryStore.sessions.get(neonUser.sid)
+        : Array.from(devMemoryStore.sessions.values()).find((s) => s.tokenHash === tokenHash);
+      if (
+        !devSession ||
+        devSession.tokenHash !== tokenHash ||
+        devSession.revokedAt !== null ||
+        devSession.expiresAt <= Date.now()
+      ) {
         return null;
       }
       const devUser = devMemoryStore.users.get(neonUser.uid);
-      if (devUser) {
-        if (devUser.isSuspended || devUser.is_suspended) return null;
-        const effectiveRole = resolveEffectiveRole(neonUser.email, devUser.role);
-        const flags = computeRoleFlags(neonUser.email, effectiveRole);
-        return { ...neonUser, role: effectiveRole, ...flags };
+      if (!devUser || devUser.isSuspended || devUser.is_suspended) {
+        return null;
       }
+      const effectiveRole = resolveEffectiveRole(neonUser.email, devUser.role);
+      const flags = computeRoleFlags(neonUser.email, effectiveRole);
+      return { ...neonUser, role: effectiveRole, ...flags };
     }
-    return neonUser;
   }
 
   // 2. Unit-test token helper ONLY in NODE_ENV === 'test'
@@ -351,7 +344,7 @@ export function isGoogleOAuthConfigured(): boolean {
   return Boolean(getGoogleClientId() && getGoogleClientSecret());
 }
 
-export interface OAuthStatePayload {
+interface OAuthStatePayload {
   nonce: string;
   mode: 'login' | 'register';
   origin: string;

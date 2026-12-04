@@ -11,8 +11,6 @@
  */
 
 import crypto from 'crypto';
-import type { Property, UserDocument, Notification, ChatSession } from '../src/types.js';
-import type { UserAccountRecord } from '../src/core/domain/entities.js';
 import {
   isNeonConfigured,
   getNeonSql,
@@ -20,15 +18,42 @@ import {
   devMemoryStore,
 } from './_lib/neon.js';
 import {
+  isSuperAdminEmail,
   verifyAuthHeaderAsync,
-  resolveEffectiveRole,
   normalizeEmail,
   getQueryParams,
-  getJsonBody,
   type VerifiedAuthUser,
 } from './_lib/auth.js';
+import {
+  asArray,
+  mapPropertyRowToDomain,
+  mapUserRowToDomain,
+  mapDocumentRowToDomain,
+  mapPurchaseRowToDomain,
+  mapChatSessionRowToDomain,
+  mapNotificationRowToDomain,
+  mapReviewRowToDomain,
+  mapReportRowToDomain,
+  mapAlertRowToDomain,
+  mapContactRowToDomain,
+  mapLeadRowToDomain,
+  mapViewingRowToDomain,
+} from './_lib/mappers.js';
+import {
+  EMAIL_REGEX,
+  parseJsonBodyStrict,
+  validateHttpUrl,
+} from './_lib/validation.js';
+import {
+  collectPropertyStorageKeys,
+  deleteStorageKeysBestEffort,
+  extractStoragePathFromUrl,
+} from './_lib/storage.js';
+import type { Property, Notification, ChatSession } from '../src/types.js';
 
-export type CanonicalTable =
+export { mapPropertyRowToDomain };
+
+type CanonicalTable =
   | 'properties'
   | 'users'
   | 'user_documents'
@@ -63,247 +88,28 @@ const TABLE_ALIASES: Record<string, CanonicalTable> = {
   viewingAppointments: 'viewing_appointments',
 };
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function toIso(val: unknown): string | undefined {
-  if (!val) return undefined;
-  if (val instanceof Date) return val.toISOString();
-  const str = String(val);
-  return str || undefined;
-}
-
-function asArray<T = any>(val: unknown): T[] {
-  return Array.isArray(val) ? val : [];
-}
-
-// ----------------------------------------------------------------------------
-// Lossless Row <-> Domain Mappers (Shared with api/admin.ts)
-// ----------------------------------------------------------------------------
-
-export function mapPropertyRowToDomain(row: Record<string, any>): Property {
-  const raw = row.raw_payload && typeof row.raw_payload === 'object' ? row.raw_payload : {};
-  return {
-    ...raw,
-    id: String(row.id),
-    authorUid: row.author_uid ?? raw.authorUid ?? undefined,
-    title: String(row.title ?? raw.title ?? ''),
-    description: row.description ?? raw.description ?? undefined,
-    price: Number(row.price ?? raw.price ?? 0),
-    currency: (row.currency ?? raw.currency ?? 'EGP') as 'EGP' | 'USD',
-    location: String(row.location ?? raw.location ?? ''),
-    compound: row.compound ?? raw.compound ?? undefined,
-    developer: row.developer ?? raw.developer ?? undefined,
-    propertyType: row.property_type ?? raw.propertyType ?? undefined,
-    bedrooms: Number(row.bedrooms ?? raw.bedrooms ?? 0),
-    bathrooms: Number(row.bathrooms ?? raw.bathrooms ?? 0),
-    area: Number(row.area ?? raw.area ?? 0),
-    areaTo: row.area_to != null ? Number(row.area_to) : raw.areaTo,
-    gardenArea: row.garden_area != null ? Number(row.garden_area) : raw.gardenArea,
-    roofArea: row.roof_area != null ? Number(row.roof_area) : raw.roofArea,
-    floor: row.floor ?? raw.floor ?? undefined,
-    finishing: row.finishing ?? raw.finishing ?? undefined,
-    view: row.view_desc ?? raw.view ?? undefined,
-    furnished: Boolean(row.furnished ?? raw.furnished ?? false),
-    deliveryDate: row.delivery_date ?? raw.deliveryDate ?? undefined,
-    deliveryTimeline: row.delivery_timeline ?? raw.deliveryTimeline ?? undefined,
-    status: (row.status ?? raw.status ?? 'For Sale') as 'For Sale' | 'For Rent',
-    availability: (row.availability ?? raw.availability ?? 'Available') as 'Available' | 'Sold' | 'Reserved',
-    listingState: (row.listing_state ?? raw.listingState ?? 'Live') as 'Draft' | 'Live' | 'Removed',
-    lifecycleStatus: row.lifecycle_status ?? raw.lifecycleStatus ?? undefined,
-    isVerified: Boolean(row.is_verified ?? raw.isVerified ?? false),
-    verificationStatus: (row.verification_status ?? raw.verificationStatus ?? 'Pending') as
-      | 'Pending'
-      | 'Verified'
-      | 'Rejected',
-    verifiedBy: row.verified_by ?? raw.verifiedBy ?? undefined,
-    verifiedAt: toIso(row.verified_at) ?? raw.verifiedAt ?? undefined,
-    reviewNote: row.review_note ?? raw.reviewNote ?? undefined,
-    rejectedAt: toIso(row.rejected_at) ?? raw.rejectedAt ?? undefined,
-    imageUrl: String(row.image_url ?? raw.imageUrl ?? ''),
-    images: asArray<string>(row.images ?? raw.images),
-    panoramas: asArray<string>(row.panoramas ?? raw.panoramas),
-    floorPlanUrls: asArray<string>(row.floor_plan_urls ?? raw.floorPlanUrls),
-    depthMaps: asArray<string>(row.depth_maps ?? raw.depthMaps),
-    videoUrl: row.video_url ?? raw.videoUrl ?? undefined,
-    digitalTwinUrl: row.digital_twin_url ?? raw.digitalTwinUrl ?? undefined,
-    threeDTour: row.three_d_tour ?? raw.threeDTour ?? undefined,
-    paymentPlans: asArray(row.payment_plans ?? raw.paymentPlans),
-    paymentMethods: asArray<string>(row.payment_methods ?? raw.paymentMethods),
-    amenities: asArray<string>(row.amenities ?? raw.amenities),
-    trustMatrix: row.trust_matrix ?? raw.trustMatrix ?? undefined,
-    granularVerification: row.granular_verification ?? raw.granularVerification ?? undefined,
-    registrationNumber: row.registration_number ?? raw.registrationNumber ?? undefined,
-    courtSignatureValidity: Boolean(row.court_signature_validity ?? raw.courtSignatureValidity ?? false),
-    isResale: Boolean(row.is_resale ?? raw.isResale ?? false),
-    yallaSahel: Boolean(row.yalla_sahel ?? raw.yallaSahel ?? false),
-    village: row.village ?? raw.village ?? undefined,
-    contactPhone: row.contact_phone ?? raw.contactPhone ?? undefined,
-    lat: row.lat != null ? Number(row.lat) : raw.lat,
-    lng: row.lng != null ? Number(row.lng) : raw.lng,
-    unitCode: row.unit_code ?? raw.unitCode ?? undefined,
-    unitModel: row.unit_model ?? raw.unitModel ?? undefined,
-    buildingType: row.building_type ?? raw.buildingType ?? undefined,
-    floorsDescription: row.floors_description ?? raw.floorsDescription ?? undefined,
-    maintenanceFee: row.maintenance_fee != null ? Number(row.maintenance_fee) : raw.maintenanceFee,
-    phase: row.phase ?? raw.phase ?? undefined,
-    projectAreaFeddan: row.project_area_feddan != null ? Number(row.project_area_feddan) : raw.projectAreaFeddan,
-    greenSpacePercent: row.green_space_percent != null ? Number(row.green_space_percent) : raw.greenSpacePercent,
-    financing: asArray<string>(row.financing ?? raw.financing),
-    masterPlanUrl: row.master_plan_url ?? raw.masterPlanUrl ?? undefined,
-    legalDocs: asArray<string>(row.legal_docs ?? raw.legalDocs),
-    publishDate: row.publish_date ?? raw.publishDate ?? toIso(row.created_at),
-  };
-}
-
-export function mapUserRowToDomain(row: Record<string, any>): UserAccountRecord {
-  const email = normalizeEmail(row.email || '');
-  const role = resolveEffectiveRole(email, row.role);
-  return {
-    id: String(row.id),
-    uid: String(row.id),
-    email,
-    name: String(row.name || email.split('@')[0] || 'User'),
-    phone: row.phone ? String(row.phone) : '',
-    role,
-    kycStatus: (row.kyc_status || row.kycStatus || 'unverified') as UserAccountRecord['kycStatus'],
-    isSuspended: Boolean(row.is_suspended ?? row.isSuspended ?? false),
-    avatarUrl: row.avatar_url || row.avatarUrl || undefined,
-    preferences: String(row.preferences || ''),
-    createdAt: toIso(row.created_at) || row.createdAt,
-    lastLoginAt: toIso(row.last_login_at) || row.lastLoginAt,
-  };
-}
-
-export function mapDocumentRowToDomain(row: Record<string, any>): UserDocument {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    ownerUid: String(row.owner_uid ?? payload.ownerUid ?? ''),
-    name: String(row.name ?? payload.name ?? ''),
-    type: String(row.type ?? payload.type ?? 'document'),
-    reviewStatus: (row.review_status ?? payload.reviewStatus ?? 'Uploaded') as UserDocument['reviewStatus'],
-    reviewedBy: row.reviewed_by ?? payload.reviewedBy ?? undefined,
-    reviewedAt: toIso(row.reviewed_at) ?? payload.reviewedAt ?? undefined,
-    reviewNote: row.review_note ?? payload.reviewNote ?? undefined,
-    storagePath: row.storage_path ?? payload.storagePath ?? undefined,
-    content: row.content ?? payload.content ?? undefined,
-    size: Number(row.size_bytes ?? payload.size ?? 0),
-    uploadDate: String(row.upload_date ?? payload.uploadDate ?? toIso(row.created_at) ?? new Date().toISOString()),
-  };
-}
-
-export function mapPurchaseRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    propertyId: row.property_id ?? payload.propertyId ?? '',
-    userId: row.user_id ?? payload.userId ?? '',
-    status: String(row.status ?? payload.status ?? 'processing'),
-    purchaseDate: payload.purchaseDate || toIso(row.created_at) || new Date().toISOString(),
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
-
-export function mapChatSessionRowToDomain(row: Record<string, any>): ChatSession {
-  return {
-    id: String(row.id),
-    userId: String(row.user_id ?? row.userId ?? ''),
-    title: String(row.title ?? 'Chat'),
-    messages: asArray(row.messages),
-    lastUpdatedAt: toIso(row.last_updated_at) || row.lastUpdatedAt || new Date().toISOString(),
-  };
-}
-
-export function mapNotificationRowToDomain(row: Record<string, any>): Notification {
-  return {
-    id: String(row.id),
-    userId: String(row.user_id ?? row.userId ?? ''),
-    title: String(row.title ?? ''),
-    message: String(row.message ?? ''),
-    read: Boolean(row.read ?? false),
-    date: String(row.date ?? toIso(row.created_at) ?? new Date().toISOString()),
-  };
-}
-
-export function mapReviewRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    propertyId: String(row.property_id ?? payload.propertyId ?? ''),
-    userId: row.user_id ?? payload.userId ?? undefined,
-    rating: Number(row.rating ?? payload.rating ?? 5),
-    comment: String(row.comment ?? payload.comment ?? ''),
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
-
-export function mapReportRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    propertyId: row.property_id ?? payload.propertyId ?? undefined,
-    reporterId: row.reporter_id ?? payload.reporterId ?? undefined,
-    reason: String(row.reason ?? payload.reason ?? ''),
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
-
-export function mapAlertRowToDomain(row: Record<string, any>): Record<string, any> {
-  return {
-    id: String(row.id),
-    email: String(row.email ?? ''),
-    userId: row.user_id ?? undefined,
-    criteria: row.criteria && typeof row.criteria === 'object' ? row.criteria : {},
-    createdAt: toIso(row.created_at),
-  };
-}
-
-export function mapContactRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    name: String(row.name ?? payload.name ?? ''),
-    email: String(row.email ?? payload.email ?? ''),
-    message: String(row.message ?? payload.message ?? ''),
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
-
-export function mapLeadRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    propertyId: row.property_id ?? payload.propertyId ?? '',
-    buyerId: row.buyer_id ?? payload.buyerId ?? undefined,
-    buyerName: row.buyer_name ?? payload.buyerName ?? '',
-    buyerPhone: row.buyer_phone ?? payload.buyerPhone ?? '',
-    agentId: row.agent_id ?? payload.agentId ?? undefined,
-    status: String(row.status ?? payload.status ?? 'new'),
-    notes: row.notes ?? payload.notes ?? '',
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
-
-export function mapViewingRowToDomain(row: Record<string, any>): Record<string, any> {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  return {
-    ...payload,
-    id: String(row.id),
-    propertyId: row.property_id ?? payload.propertyId ?? '',
-    buyerId: row.buyer_id ?? payload.buyerId ?? undefined,
-    agentId: row.agent_id ?? payload.agentId ?? undefined,
-    visitType: String(row.visit_type ?? payload.visitType ?? 'in_person'),
-    scheduledAt: toIso(row.scheduled_at) ?? payload.scheduledAt ?? undefined,
-    status: String(row.status ?? payload.status ?? 'scheduled'),
-    createdAt: toIso(row.created_at) || payload.createdAt,
-  };
-}
+const MATERIAL_PROPERTY_FIELDS = [
+  'title',
+  'price',
+  'currency',
+  'location',
+  'area',
+  'areaTo',
+  'status',
+  'propertyType',
+  'compound',
+  'developer',
+  'contactPhone',
+  'legalDocs',
+  'registrationNumber',
+  'courtSignatureValidity',
+  'isResale',
+  'gardenArea',
+  'roofArea',
+  'maintenanceFee',
+  'images',
+  'imageUrl',
+] as const;
 
 function getDevTableMap(table: CanonicalTable): Map<string, Record<string, any>> {
   return devMemoryStore[table] as Map<string, Record<string, any>>;
@@ -312,13 +118,25 @@ function getDevTableMap(table: CanonicalTable): Map<string, Record<string, any>>
 function stripAdminOnlyPropertyFields(data: Record<string, any>, isAdmin: boolean): Record<string, any> {
   if (isAdmin) return { ...data };
   const safe = { ...data };
-  delete safe.isVerified;
-  delete safe.verificationStatus;
+  // Non-admins may only downgrade verificationStatus to Pending (or set isVerified: false); never self-verify/reject.
+  if (safe.verificationStatus !== 'Pending') {
+    delete safe.verificationStatus;
+  }
+  if (safe.isVerified !== false) {
+    delete safe.isVerified;
+  }
   delete safe.verifiedBy;
   delete safe.verifiedAt;
   delete safe.reviewNote;
   delete safe.rejectedAt;
   return safe;
+}
+
+function hasMaterialPropertyChange(existing: Record<string, any>, patch: Record<string, any>): boolean {
+  return MATERIAL_PROPERTY_FIELDS.some((field) => {
+    if (!(field in patch) || patch[field] === undefined) return false;
+    return JSON.stringify(patch[field]) !== JSON.stringify(existing[field]);
+  });
 }
 
 function stripAdminOnlyDocumentFields(data: Record<string, any>, isAdmin: boolean): Record<string, any> {
@@ -333,7 +151,9 @@ function stripAdminOnlyDocumentFields(data: Record<string, any>, isAdmin: boolea
 
 async function fetchRecordById(table: CanonicalTable, id: string): Promise<Record<string, any> | null> {
   if (!isNeonConfigured()) {
-    return getDevTableMap(table).get(id) || null;
+    const raw = getDevTableMap(table).get(id) || null;
+    if (!raw) return null;
+    return table === 'users' ? mapUserRowToDomain(raw) : raw;
   }
   await ensureNeonSchema();
   const sql = getNeonSql();
@@ -378,7 +198,7 @@ async function fetchRecordById(table: CanonicalTable, id: string): Promise<Recor
   }
 }
 
-async function upsertPropertyNeon(prop: Record<string, any>): Promise<Property> {
+async function insertPropertyNeon(prop: Record<string, any>): Promise<Property | null> {
   await ensureNeonSchema();
   const sql = getNeonSql();
   const rows = (await sql`
@@ -464,73 +284,85 @@ async function upsertPropertyNeon(prop: Record<string, any>): Promise<Property> 
       ${JSON.stringify(prop)}::jsonb,
       NOW()
     )
-    ON CONFLICT (id) DO UPDATE SET
-      author_uid = EXCLUDED.author_uid,
-      title = EXCLUDED.title,
-      description = EXCLUDED.description,
-      price = EXCLUDED.price,
-      currency = EXCLUDED.currency,
-      location = EXCLUDED.location,
-      compound = EXCLUDED.compound,
-      developer = EXCLUDED.developer,
-      property_type = EXCLUDED.property_type,
-      bedrooms = EXCLUDED.bedrooms,
-      bathrooms = EXCLUDED.bathrooms,
-      area = EXCLUDED.area,
-      area_to = EXCLUDED.area_to,
-      garden_area = EXCLUDED.garden_area,
-      roof_area = EXCLUDED.roof_area,
-      floor = EXCLUDED.floor,
-      finishing = EXCLUDED.finishing,
-      view_desc = EXCLUDED.view_desc,
-      furnished = EXCLUDED.furnished,
-      delivery_date = EXCLUDED.delivery_date,
-      delivery_timeline = EXCLUDED.delivery_timeline,
-      status = EXCLUDED.status,
-      availability = EXCLUDED.availability,
-      listing_state = EXCLUDED.listing_state,
-      lifecycle_status = EXCLUDED.lifecycle_status,
-      is_verified = EXCLUDED.is_verified,
-      verification_status = EXCLUDED.verification_status,
-      verified_by = EXCLUDED.verified_by,
-      verified_at = EXCLUDED.verified_at,
-      review_note = EXCLUDED.review_note,
-      rejected_at = EXCLUDED.rejected_at,
-      image_url = EXCLUDED.image_url,
-      images = EXCLUDED.images,
-      panoramas = EXCLUDED.panoramas,
-      floor_plan_urls = EXCLUDED.floor_plan_urls,
-      depth_maps = EXCLUDED.depth_maps,
-      video_url = EXCLUDED.video_url,
-      digital_twin_url = EXCLUDED.digital_twin_url,
-      three_d_tour = EXCLUDED.three_d_tour,
-      payment_plans = EXCLUDED.payment_plans,
-      payment_methods = EXCLUDED.payment_methods,
-      amenities = EXCLUDED.amenities,
-      trust_matrix = EXCLUDED.trust_matrix,
-      granular_verification = EXCLUDED.granular_verification,
-      registration_number = EXCLUDED.registration_number,
-      court_signature_validity = EXCLUDED.court_signature_validity,
-      is_resale = EXCLUDED.is_resale,
-      yalla_sahel = EXCLUDED.yalla_sahel,
-      village = EXCLUDED.village,
-      contact_phone = EXCLUDED.contact_phone,
-      lat = EXCLUDED.lat,
-      lng = EXCLUDED.lng,
-      unit_code = EXCLUDED.unit_code,
-      unit_model = EXCLUDED.unit_model,
-      building_type = EXCLUDED.building_type,
-      floors_description = EXCLUDED.floors_description,
-      maintenance_fee = EXCLUDED.maintenance_fee,
-      phase = EXCLUDED.phase,
-      project_area_feddan = EXCLUDED.project_area_feddan,
-      green_space_percent = EXCLUDED.green_space_percent,
-      financing = EXCLUDED.financing,
-      master_plan_url = EXCLUDED.master_plan_url,
-      legal_docs = EXCLUDED.legal_docs,
-      publish_date = EXCLUDED.publish_date,
-      raw_payload = EXCLUDED.raw_payload,
+    ON CONFLICT (id) DO NOTHING
+    RETURNING *
+  `) as Record<string, any>[];
+
+  return rows[0] ? mapPropertyRowToDomain(rows[0]) : null;
+}
+
+async function updatePropertyNeon(prop: Record<string, any>): Promise<Property> {
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const rows = (await sql`
+    UPDATE properties SET
+      author_uid = ${prop.authorUid || null},
+      title = ${String(prop.title || 'Untitled Property').slice(0, 250)},
+      description = ${prop.description ?? null},
+      price = ${Number(prop.price || 0)},
+      currency = ${prop.currency || 'EGP'},
+      location = ${String(prop.location || 'Egypt').slice(0, 200)},
+      compound = ${prop.compound ?? null},
+      developer = ${prop.developer ?? null},
+      property_type = ${prop.propertyType ?? null},
+      bedrooms = ${Number(prop.bedrooms || 0)},
+      bathrooms = ${Number(prop.bathrooms || 0)},
+      area = ${Number(prop.area || 0)},
+      area_to = ${prop.areaTo != null ? Number(prop.areaTo) : null},
+      garden_area = ${prop.gardenArea != null ? Number(prop.gardenArea) : null},
+      roof_area = ${prop.roofArea != null ? Number(prop.roofArea) : null},
+      floor = ${prop.floor ?? null},
+      finishing = ${prop.finishing ?? null},
+      view_desc = ${prop.view ?? null},
+      furnished = ${Boolean(prop.furnished ?? false)},
+      delivery_date = ${prop.deliveryDate ?? null},
+      delivery_timeline = ${prop.deliveryTimeline ?? null},
+      status = ${prop.status || 'For Sale'},
+      availability = ${prop.availability || 'Available'},
+      listing_state = ${prop.listingState || 'Live'},
+      lifecycle_status = ${prop.lifecycleStatus ?? null},
+      is_verified = ${Boolean(prop.isVerified ?? false)},
+      verification_status = ${prop.verificationStatus || 'Pending'},
+      verified_by = ${prop.verifiedBy ?? null},
+      verified_at = ${prop.verifiedAt ? new Date(prop.verifiedAt).toISOString() : null}::timestamptz,
+      review_note = ${prop.reviewNote ?? null},
+      rejected_at = ${prop.rejectedAt ? new Date(prop.rejectedAt).toISOString() : null}::timestamptz,
+      image_url = ${prop.imageUrl || ''},
+      images = ${JSON.stringify(asArray(prop.images))}::jsonb,
+      panoramas = ${JSON.stringify(asArray(prop.panoramas))}::jsonb,
+      floor_plan_urls = ${JSON.stringify(asArray(prop.floorPlanUrls))}::jsonb,
+      depth_maps = ${JSON.stringify(asArray(prop.depthMaps))}::jsonb,
+      video_url = ${prop.videoUrl ?? null},
+      digital_twin_url = ${prop.digitalTwinUrl ?? null},
+      three_d_tour = ${prop.threeDTour ? JSON.stringify(prop.threeDTour) : null}::jsonb,
+      payment_plans = ${JSON.stringify(asArray(prop.paymentPlans))}::jsonb,
+      payment_methods = ${JSON.stringify(asArray(prop.paymentMethods))}::jsonb,
+      amenities = ${JSON.stringify(asArray(prop.amenities))}::jsonb,
+      trust_matrix = ${prop.trustMatrix ? JSON.stringify(prop.trustMatrix) : null}::jsonb,
+      granular_verification = ${prop.granularVerification ? JSON.stringify(prop.granularVerification) : null}::jsonb,
+      registration_number = ${prop.registrationNumber ?? null},
+      court_signature_validity = ${Boolean(prop.courtSignatureValidity ?? false)},
+      is_resale = ${Boolean(prop.isResale ?? false)},
+      yalla_sahel = ${Boolean(prop.yallaSahel ?? false)},
+      village = ${prop.village ?? null},
+      contact_phone = ${prop.contactPhone ?? null},
+      lat = ${prop.lat != null ? Number(prop.lat) : null},
+      lng = ${prop.lng != null ? Number(prop.lng) : null},
+      unit_code = ${prop.unitCode ?? null},
+      unit_model = ${prop.unitModel ?? null},
+      building_type = ${prop.buildingType ?? null},
+      floors_description = ${prop.floorsDescription ?? null},
+      maintenance_fee = ${prop.maintenanceFee != null ? Number(prop.maintenanceFee) : null},
+      phase = ${prop.phase ?? null},
+      project_area_feddan = ${prop.projectAreaFeddan != null ? Number(prop.projectAreaFeddan) : null},
+      green_space_percent = ${prop.greenSpacePercent != null ? Number(prop.greenSpacePercent) : null},
+      financing = ${JSON.stringify(asArray(prop.financing))}::jsonb,
+      master_plan_url = ${prop.masterPlanUrl ?? null},
+      legal_docs = ${JSON.stringify(asArray(prop.legalDocs))}::jsonb,
+      publish_date = ${prop.publishDate || new Date().toISOString()},
+      raw_payload = ${JSON.stringify(prop)}::jsonb,
       updated_at = NOW()
+    WHERE id = ${prop.id}
     RETURNING *
   `) as Record<string, any>[];
 
@@ -580,7 +412,11 @@ export default async function handler(req: any, res: any) {
   }
 
   const query = getQueryParams(req);
-  const body = getJsonBody(req);
+  const parsedBody = parseJsonBodyStrict(req);
+  if (!parsedBody.ok) {
+    return res.status(400).json({ error: parsedBody.error });
+  }
+  const body = parsedBody.data;
   const rawTable = String(query.table || body.table || '').trim();
   const table = TABLE_ALIASES[rawTable];
 
@@ -656,6 +492,10 @@ export default async function handler(req: any, res: any) {
           if (filters.authorUid) items = items.filter((p) => p.authorUid === filters.authorUid);
           if (filters.status) items = items.filter((p) => p.status === filters.status);
           if (filters.yallaSahel === 'true') items = items.filter((p) => Boolean(p.yallaSahel));
+          if (filters.location) {
+            const loc = filters.location.toLowerCase();
+            items = items.filter((p) => String(p.location || '').toLowerCase().includes(loc));
+          }
         }
         if (table === 'reviews' && filters.propertyId) {
           items = items.filter((r) => r.propertyId === filters.propertyId);
@@ -670,25 +510,24 @@ export default async function handler(req: any, res: any) {
 
       switch (table) {
         case 'properties': {
+          const includeRemoved = Boolean(auth?.isAdmin);
+          const callerUid = auth?.uid || null;
+          const authorFilter = filters.authorUid ? String(filters.authorUid) : null;
+          const statusFilter = filters.status ? String(filters.status) : null;
+          const yallaOnly = filters.yallaSahel === 'true';
+          const locationPattern = filters.location ? `%${String(filters.location).trim()}%` : null;
+
           const rows = (await sql`
             SELECT * FROM properties
+            WHERE (${includeRemoved} OR COALESCE(listing_state, 'Live') <> 'Removed' OR (${callerUid}::text IS NOT NULL AND author_uid = ${callerUid}))
+              AND (${authorFilter}::text IS NULL OR author_uid = ${authorFilter})
+              AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
+              AND (${!yallaOnly} OR yalla_sahel = TRUE)
+              AND (${locationPattern}::text IS NULL OR location ILIKE ${locationPattern})
             ORDER BY created_at DESC
             LIMIT ${limit}
           `) as Record<string, any>[];
-          items = rows
-            .map(mapPropertyRowToDomain)
-            .filter((p) => {
-              if (p.listingState === 'Removed' && !auth?.isAdmin && (!auth || p.authorUid !== auth.uid)) {
-                return false;
-              }
-              if (filters.authorUid && p.authorUid !== filters.authorUid) return false;
-              if (filters.status && p.status !== filters.status) return false;
-              if (filters.yallaSahel === 'true' && !p.yallaSahel) return false;
-              if (filters.location && !p.location.toLowerCase().includes(filters.location.toLowerCase())) {
-                return false;
-              }
-              return true;
-            });
+          items = rows.map(mapPropertyRowToDomain);
           break;
         }
         case 'users': {
@@ -792,16 +631,27 @@ export default async function handler(req: any, res: any) {
 
       // Table-specific validation & privilege guard
       if (table === 'properties') {
-        if (!payload.title || typeof payload.title !== 'string') {
+        if (!payload.title || typeof payload.title !== 'string' || !payload.title.trim()) {
           return res.status(400).json({ error: 'INVALID_REQUEST: Property title is required.' });
         }
-        if (!payload.location || typeof payload.location !== 'string') {
+        if (!payload.location || typeof payload.location !== 'string' || !payload.location.trim()) {
           return res.status(400).json({ error: 'INVALID_REQUEST: Property location is required.' });
         }
+        const priceNum = Number(payload.price);
+        if (!Number.isFinite(priceNum) || priceNum <= 0) {
+          return res.status(400).json({ error: 'INVALID_REQUEST: Property price must be a finite positive number.' });
+        }
+        const areaNum = Number(payload.area);
+        if (!Number.isFinite(areaNum) || areaNum <= 0) {
+          return res.status(400).json({ error: 'INVALID_REQUEST: Property area must be a finite positive number.' });
+        }
+
         const safe = stripAdminOnlyPropertyFields(payload, auth!.isAdmin);
         const propObj = {
           ...safe,
           id,
+          price: priceNum,
+          area: areaNum,
           authorUid: auth!.isAdmin && safe.authorUid ? String(safe.authorUid) : auth!.uid,
           isVerified: auth!.isAdmin ? Boolean(safe.isVerified ?? false) : false,
           verificationStatus: auth!.isAdmin ? safe.verificationStatus || 'Pending' : 'Pending',
@@ -810,10 +660,16 @@ export default async function handler(req: any, res: any) {
           publishDate: safe.publishDate || nowIso,
         };
         if (!isNeonConfigured()) {
+          if (getDevTableMap('properties').has(id)) {
+            return res.status(409).json({ error: `CONFLICT: Property '${id}' already exists.` });
+          }
           getDevTableMap('properties').set(id, propObj);
           return res.status(201).json({ success: true, id, item: propObj, data: propObj });
         }
-        const saved = await upsertPropertyNeon(propObj);
+        const saved = await insertPropertyNeon(propObj);
+        if (!saved) {
+          return res.status(409).json({ error: `CONFLICT: Property '${id}' already exists.` });
+        }
         return res.status(201).json({ success: true, id: saved.id, item: saved, data: saved });
       }
 
@@ -925,6 +781,10 @@ export default async function handler(req: any, res: any) {
           lastUpdatedAt: payload.lastUpdatedAt || nowIso,
         };
         if (!isNeonConfigured()) {
+          const existingChat = getDevTableMap('chat_sessions').get(id);
+          if (existingChat && existingChat.userId !== auth!.uid && !auth!.isAdmin) {
+            return res.status(403).json({ error: 'FORBIDDEN: Chat session belongs to another user.' });
+          }
           getDevTableMap('chat_sessions').set(id, item);
           return res.status(201).json({ success: true, id, item, data: item });
         }
@@ -940,7 +800,10 @@ export default async function handler(req: any, res: any) {
           WHERE chat_sessions.user_id = ${auth!.uid}
           RETURNING *
         `) as Record<string, any>[];
-        const saved = rows[0] ? mapChatSessionRowToDomain(rows[0]) : item;
+        if (!rows[0]) {
+          return res.status(403).json({ error: 'FORBIDDEN: Chat session belongs to another user.' });
+        }
+        const saved = mapChatSessionRowToDomain(rows[0]);
         return res.status(201).json({ success: true, id: saved.id, item: saved, data: saved });
       }
 
@@ -1020,14 +883,25 @@ export default async function handler(req: any, res: any) {
       }
 
       if (table === 'crm_leads') {
+        const requestedAgentId = payload.agentId ? String(payload.agentId) : null;
+        const propId = payload.propertyId ? String(payload.propertyId) : null;
+        let verifiedAgentId: string | null = requestedAgentId;
+        if (!auth!.isAdmin && propId && isNeonConfigured()) {
+          await ensureNeonSchema();
+          const sql = getNeonSql();
+          const propRows = (await sql`SELECT author_uid FROM properties WHERE id = ${propId} LIMIT 1`) as Record<string, any>[];
+          if (propRows[0]?.author_uid) {
+            verifiedAgentId = String(propRows[0].author_uid);
+          }
+        }
         const item = {
           ...payload,
           id,
-          propertyId: payload.propertyId ? String(payload.propertyId) : null,
-          buyerId: payload.buyerId || auth!.uid,
+          propertyId: propId,
+          buyerId: auth!.isAdmin && payload.buyerId ? String(payload.buyerId) : auth!.uid,
           buyerName: String(payload.buyerName || '').slice(0, 120),
           buyerPhone: String(payload.buyerPhone || '').slice(0, 40),
-          agentId: payload.agentId || null,
+          agentId: auth!.isAdmin ? requestedAgentId : verifiedAgentId,
           status: String(payload.status || 'new'),
           notes: String(payload.notes || '').slice(0, 2000),
           createdAt: nowIso,
@@ -1082,7 +956,13 @@ export default async function handler(req: any, res: any) {
       if (!auth) return res.status(401).json({ error: 'UNAUTHORIZED: Authentication required.' });
       if (!recordId) return res.status(400).json({ error: 'INVALID_REQUEST: id is required for update.' });
 
-      const patch = (body.data && typeof body.data === 'object' ? body.data : body) as Record<string, any>;
+      const patch = (
+        body.data && typeof body.data === 'object'
+          ? body.data
+          : body.patch && typeof body.patch === 'object'
+            ? body.patch
+            : body
+      ) as Record<string, any>;
       const existing = await fetchRecordById(table, recordId);
 
       // Upsert support for chat_sessions owned by the current user
@@ -1103,8 +983,16 @@ export default async function handler(req: any, res: any) {
         const rows = (await sql`
           INSERT INTO chat_sessions (id, user_id, title, messages, last_updated_at)
           VALUES (${recordId}, ${item.userId}, ${item.title}, ${JSON.stringify(item.messages)}::jsonb, ${item.lastUpdatedAt}::timestamptz)
+          ON CONFLICT (id) DO UPDATE SET
+            title = EXCLUDED.title,
+            messages = EXCLUDED.messages,
+            last_updated_at = EXCLUDED.last_updated_at
+          WHERE chat_sessions.user_id = ${auth.uid}
           RETURNING *
         `) as Record<string, any>[];
+        if (!rows[0]) {
+          return res.status(403).json({ error: 'FORBIDDEN: Chat session belongs to another user.' });
+        }
         const saved = mapChatSessionRowToDomain(rows[0]);
         return res.status(200).json({ success: true, id: saved.id, item: saved, data: saved });
       }
@@ -1115,13 +1003,38 @@ export default async function handler(req: any, res: any) {
       }
 
       if (table === 'properties') {
+        if (patch.price !== undefined) {
+          const pNum = Number(patch.price);
+          if (!Number.isFinite(pNum) || pNum <= 0) {
+            return res.status(400).json({ error: 'INVALID_REQUEST: Property price must be a finite positive number.' });
+          }
+        }
+        if (patch.area !== undefined) {
+          const aNum = Number(patch.area);
+          if (!Number.isFinite(aNum) || aNum <= 0) {
+            return res.status(400).json({ error: 'INVALID_REQUEST: Property area must be a finite positive number.' });
+          }
+        }
         const safePatch = stripAdminOnlyPropertyFields(patch, auth.isAdmin);
-        const merged = { ...existing, ...safePatch, id: recordId, authorUid: existing.authorUid };
+        const merged: Record<string, any> = {
+          ...existing,
+          ...safePatch,
+          id: recordId,
+          authorUid: existing.authorUid,
+        };
+        if (!auth.isAdmin && (hasMaterialPropertyChange(existing, safePatch) || safePatch.verificationStatus === 'Pending')) {
+          merged.isVerified = false;
+          merged.verificationStatus = 'Pending';
+          merged.verifiedBy = undefined;
+          merged.verifiedAt = undefined;
+          merged.reviewNote = undefined;
+          merged.rejectedAt = undefined;
+        }
         if (!isNeonConfigured()) {
           getDevTableMap('properties').set(recordId, merged);
           return res.status(200).json({ success: true, id: recordId, item: merged, data: merged });
         }
-        const saved = await upsertPropertyNeon(merged);
+        const saved = await updatePropertyNeon(merged);
         return res.status(200).json({ success: true, id: saved.id, item: saved, data: saved });
       }
 
@@ -1130,7 +1043,19 @@ export default async function handler(req: any, res: any) {
         const allowedName = typeof patch.name === 'string' ? patch.name.trim().slice(0, 120) : existing.name;
         const allowedPhone = typeof patch.phone === 'string' ? patch.phone.trim().slice(0, 40) : existing.phone;
         const allowedPrefs = typeof patch.preferences === 'string' ? patch.preferences.slice(0, 2000) : existing.preferences;
-        const allowedAvatar = typeof patch.avatarUrl === 'string' ? patch.avatarUrl.trim().slice(0, 500) : existing.avatarUrl;
+        let allowedAvatar = existing.avatarUrl;
+        if (patch.avatarUrl !== undefined) {
+          const rawAvatar = patch.avatarUrl === null ? '' : String(patch.avatarUrl).trim();
+          if (rawAvatar === '') {
+            allowedAvatar = undefined;
+          } else {
+            const validAvatar = validateHttpUrl(rawAvatar, 500);
+            if (!validAvatar) {
+              return res.status(400).json({ error: 'INVALID_AVATAR_URL: Avatar URL must start with http:// or https://.' });
+            }
+            allowedAvatar = validAvatar;
+          }
+        }
 
         if (!isNeonConfigured()) {
           const rawUser = devMemoryStore.users.get(recordId) || existing;
@@ -1139,7 +1064,7 @@ export default async function handler(req: any, res: any) {
             name: allowedName,
             phone: allowedPhone,
             preferences: allowedPrefs,
-            avatar_url: allowedAvatar,
+            avatar_url: allowedAvatar ?? null,
           };
           devMemoryStore.users.set(recordId, updated);
           const sanitized = mapUserRowToDomain(updated);
@@ -1159,7 +1084,23 @@ export default async function handler(req: any, res: any) {
 
       if (table === 'user_documents') {
         const safePatch = stripAdminOnlyDocumentFields(patch, auth.isAdmin);
-        const merged: Record<string, any> = { ...existing, ...safePatch, id: recordId, ownerUid: existing.ownerUid };
+        const contentChanged =
+          (safePatch.content !== undefined && safePatch.content !== existing.content) ||
+          (safePatch.storagePath !== undefined && safePatch.storagePath !== existing.storagePath);
+        const merged: Record<string, any> = {
+          ...existing,
+          ...safePatch,
+          id: recordId,
+          ownerUid: existing.ownerUid,
+          ...(contentChanged && !auth.isAdmin
+            ? {
+                reviewStatus: 'Uploaded',
+                reviewedBy: undefined,
+                reviewedAt: undefined,
+                reviewNote: undefined,
+              }
+            : {}),
+        };
         if (!isNeonConfigured()) {
           getDevTableMap('user_documents').set(recordId, merged);
           return res.status(200).json({ success: true, id: recordId, item: merged, data: merged });
@@ -1246,7 +1187,20 @@ export default async function handler(req: any, res: any) {
       }
 
       if (table === 'crm_leads') {
-        const merged: Record<string, any> = { ...existing, ...patch, id: recordId };
+        const safePatch = { ...patch };
+        if (!auth.isAdmin) {
+          delete safePatch.buyerId;
+          delete safePatch.agentId;
+          delete safePatch.propertyId;
+        }
+        const merged: Record<string, any> = {
+          ...existing,
+          ...safePatch,
+          id: recordId,
+          buyerId: auth.isAdmin && safePatch.buyerId ? String(safePatch.buyerId) : existing.buyerId,
+          agentId: auth.isAdmin && safePatch.agentId !== undefined ? safePatch.agentId : existing.agentId,
+          propertyId: auth.isAdmin && safePatch.propertyId ? String(safePatch.propertyId) : existing.propertyId,
+        };
         if (!isNeonConfigured()) {
           getDevTableMap('crm_leads').set(recordId, merged);
           return res.status(200).json({ success: true, id: recordId, item: merged, data: merged });
@@ -1301,30 +1255,62 @@ export default async function handler(req: any, res: any) {
         if (!auth.isAdmin) {
           return res.status(403).json({ error: 'FORBIDDEN: Admin privileges required.' });
         }
-        if (table === 'users' && existing.role === 'super_admin' && !auth.isSuperAdmin) {
-          return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can delete a super_admin.' });
+        if (table === 'users') {
+          if ((existing.role === 'super_admin' || isSuperAdminEmail(existing.email)) && !auth.isSuperAdmin) {
+            return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can delete a super_admin.' });
+          }
+          if (recordId === auth.uid) {
+            return res.status(400).json({ error: 'CANNOT_DELETE_SELF: You cannot delete your own account.' });
+          }
         }
       } else if (!assertOwnerOrAdmin(table, existing, auth)) {
         return res.status(403).json({ error: 'FORBIDDEN: Not authorized to delete this record.' });
       }
 
+      const storageKeysToPurge: string[] = [];
+      if (table === 'properties') {
+        storageKeysToPurge.push(...collectPropertyStorageKeys(existing));
+      } else if (table === 'user_documents') {
+        const pathFromContent = extractStoragePathFromUrl(existing.content);
+        if (typeof existing.storagePath === 'string' && existing.storagePath.trim()) {
+          storageKeysToPurge.push(existing.storagePath.trim());
+        }
+        if (pathFromContent) {
+          storageKeysToPurge.push(pathFromContent);
+        }
+      }
+
       if (!isNeonConfigured()) {
         getDevTableMap(table).delete(recordId);
+        await deleteStorageKeysBestEffort(storageKeysToPurge);
         return res.status(200).json({ success: true, id: recordId, deleted: true });
       }
 
       await ensureNeonSchema();
       const sql = getNeonSql();
       switch (table) {
-        case 'properties':
+        case 'properties': {
+          const assetRows = (await sql`
+            SELECT storage_key FROM media_assets WHERE property_id = ${recordId}
+          `) as Record<string, any>[];
+          for (const row of assetRows) {
+            if (typeof row.storage_key === 'string' && row.storage_key.trim()) {
+              storageKeysToPurge.push(row.storage_key.trim());
+            }
+          }
           await sql`DELETE FROM properties WHERE id = ${recordId}`;
           break;
+        }
         case 'users':
           await sql`DELETE FROM users WHERE id = ${recordId}`;
           break;
-        case 'user_documents':
+        case 'user_documents': {
+          for (const key of storageKeysToPurge) {
+            await sql`DELETE FROM media_assets WHERE storage_key = ${key}`;
+          }
           await sql`DELETE FROM user_documents WHERE id = ${recordId}`;
           break;
+        }
         case 'purchases':
           await sql`DELETE FROM purchases WHERE id = ${recordId}`;
           break;
@@ -1354,6 +1340,7 @@ export default async function handler(req: any, res: any) {
           break;
       }
 
+      await deleteStorageKeysBestEffort(storageKeysToPurge);
       return res.status(200).json({ success: true, id: recordId, deleted: true });
     }
 

@@ -48,7 +48,7 @@ const AboutPage: React.FC<AboutPageProps> = ({ onCta, t = {}, isRtl }) => {
 
   return (
     <div
-      className={`min-h-screen bg-white dark:bg-slate-950 text-[#1b2c4d] dark:text-white font-sans w-full max-w-full overflow-x-hidden animate-fade-in transition-colors duration-500 ${
+      className={`min-h-screen bg-white dark:bg-slate-950 text-[#1b2c4d] dark:text-white font-sans w-full max-w-full overflow-x-clip animate-fade-in transition-colors duration-500 ${
         isRtl ? 'font-cairo' : ''
       }`}
       dir={isRtl ? 'rtl' : 'ltr'}
@@ -107,7 +107,7 @@ const AboutPage: React.FC<AboutPageProps> = ({ onCta, t = {}, isRtl }) => {
               <div className="w-14 h-14 bg-white dark:bg-brand-900/60 border border-slate-200/80 dark:border-brand-800/80 rounded-2xl flex items-center justify-center text-[#1b2c4d] dark:text-accent-400 shadow-xs">
                 <BrainCircuit size={30} aria-hidden="true" />
               </div>
-              <span className="font-mono text-xs font-black text-slate-400 dark:text-slate-500">
+              <span className="font-mono text-xs font-black text-slate-500 dark:text-slate-400">
                 01 / {isRtl ? 'الرؤية' : 'VISION'}
               </span>
             </div>
@@ -133,7 +133,7 @@ const AboutPage: React.FC<AboutPageProps> = ({ onCta, t = {}, isRtl }) => {
               <div className="w-14 h-14 bg-white dark:bg-brand-900/60 border border-slate-200/80 dark:border-brand-800/80 rounded-2xl flex items-center justify-center text-accent-600 dark:text-accent-400 shadow-xs">
                 <ShieldCheck size={30} aria-hidden="true" />
               </div>
-              <span className="font-mono text-xs font-black text-slate-400 dark:text-slate-500">
+              <span className="font-mono text-xs font-black text-slate-500 dark:text-slate-400">
                 02 / {isRtl ? 'المهمة' : 'MISSION'}
               </span>
             </div>
@@ -241,7 +241,7 @@ const AboutPage: React.FC<AboutPageProps> = ({ onCta, t = {}, isRtl }) => {
                 key={item.num}
                 className="group relative p-8 rounded-3xl bg-slate-50/80 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 hover:bg-white dark:hover:bg-slate-800/80 hover:border-brand-300 dark:hover:border-brand-700 hover:-translate-y-1.5 transition-all duration-300 text-center shadow-sm hover:shadow-2xl"
               >
-                <span className="absolute top-4 end-5 font-mono text-xs font-black text-slate-300 dark:text-slate-700">
+                <span className="absolute top-4 end-5 font-mono text-xs font-black text-slate-500 dark:text-slate-400">
                   {item.num}
                 </span>
                 <div className="w-16 h-16 mx-auto bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-2xl flex items-center justify-center mb-6 text-[#1b2c4d] dark:text-accent-400 shadow-xs group-hover:bg-[#1b2c4d] group-hover:text-white dark:group-hover:bg-accent-500 dark:group-hover:text-white group-hover:scale-105 transition-all duration-300">

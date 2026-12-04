@@ -209,6 +209,18 @@ function buildLocalFallbackReply(
   };
 }
 
+function normalizeWhatsAppPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  const stripped = digits.startsWith('00') ? digits.slice(2) : digits;
+  if (stripped.startsWith('01')) {
+    return `2${stripped}`;
+  }
+  if (/^2001\d{9}$/.test(stripped)) {
+    return `20${stripped.slice(3)}`;
+  }
+  return stripped;
+}
+
 export const PropertyDetailPage: React.FC<PropertyDetailPageProps> = ({
   property,
   onBack,
@@ -305,45 +317,6 @@ export const PropertyDetailPage: React.FC<PropertyDetailPageProps> = ({
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages, isLoading]);
-
-  // Per-listing Schema.org JSON-LD structured data
-  useEffect(() => {
-    const existing = document.getElementById('listing-jsonld');
-    if (existing) existing.remove();
-    const script = document.createElement('script');
-    script.type = 'application/ld+json';
-    script.id = 'listing-jsonld';
-    script.text = JSON.stringify({
-      '@context': 'https://schema.org',
-      '@type': 'Residence',
-      name: property.title,
-      description: property.description || property.title,
-      image: property.imageUrl || (property.images && property.images[0]) || undefined,
-      address: {
-        '@type': 'PostalAddress',
-        addressLocality: property.location,
-        addressCountry: 'EG',
-      },
-      numberOfRooms: property.bedrooms,
-      floorSize: { '@type': 'QuantitativeValue', value: property.area, unitCode: 'MTK' },
-      offers: {
-        '@type': 'Offer',
-        price: property.price,
-        priceCurrency: property.currency || 'EGP',
-        availability:
-          property.availability === 'Sold'
-            ? 'https://schema.org/SoldOut'
-            : property.availability === 'Reserved'
-              ? 'https://schema.org/LimitedAvailability'
-              : 'https://schema.org/InStock',
-      },
-    });
-    document.head.appendChild(script);
-    return () => {
-      const el = document.getElementById('listing-jsonld');
-      if (el) el.remove();
-    };
-  }, [property]);
 
   // Fetch unit reviews from Firestore/Neon facade
   useEffect(() => {
@@ -1020,7 +993,7 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                   {property.compound &&
                     (onOpenProject ? (
                       <>
-                        <span className="text-slate-400">—</span>
+                        <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">—</span>
                         <button
                           type="button"
                           onClick={() => onOpenProject(property.compound!)}
@@ -1127,10 +1100,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           {/* Full Specification Matrix */}
           {specRows.length > 0 && (
             <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
-              <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-4 flex items-center gap-2">
+              <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-4 flex items-center gap-2">
                 <Layers size={18} className="text-accent-500" aria-hidden="true" />
                 <span>{isRtl ? 'تفاصيل الوحدة' : 'Property details'}</span>
-              </h3>
+              </h2>
               <dl className="grid sm:grid-cols-2 gap-x-8 gap-y-0">
                 {specRows.map((row, idx) => (
                   <div
@@ -1150,9 +1123,9 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           {/* Description */}
           {property.description && (
             <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
-              <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-3">
+              <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-3">
                 {isRtl ? 'الوصف' : 'Description'}
-              </h3>
+              </h2>
               <p className="text-slate-600 dark:text-slate-300 whitespace-pre-wrap leading-relaxed text-sm sm:text-base">
                 {property.description}
               </p>
@@ -1162,10 +1135,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           {/* Location Map (Exact heading text preserved for E2E & RTL tests) */}
           <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
             <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-              <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
+              <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
                 <MapPin size={18} className="text-accent-500" aria-hidden="true" />
                 {isRtl ? 'الموقع على الخريطة' : 'Location'}
-              </h3>
+              </h2>
               <a
                 href={mapsUrl}
                 target="_blank"
@@ -1198,10 +1171,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           {validatedTourUrl && (
             <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
               <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-                <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
+                <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
                   <Box size={18} className="text-accent-500" aria-hidden="true" />
                   <span>{isRtl ? 'الجولة الافتراضية الحقيقية' : 'Real Virtual Tour'}</span>
-                </h3>
+                </h2>
                 <a
                   href={validatedTourUrl}
                   target="_blank"
@@ -1231,12 +1204,12 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
 
           {/* Seller-Stated Legal Details (STRICT copy honesty) */}
           <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
-            <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-1 flex items-center gap-2">
+            <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-1 flex items-center gap-2">
               <Shield size={18} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
               <span>{isRtl ? 'التفاصيل القانونية' : 'Legal Details'}</span>
-            </h3>
+            </h2>
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-4 flex items-center gap-1.5">
-              <Info size={13} className="shrink-0 text-slate-400" aria-hidden="true" />
+              <Info size={13} className="shrink-0 text-slate-500 dark:text-slate-400" aria-hidden="true" />
               <span>{t.listing_seller_stated}</span>
             </p>
             <div className="grid sm:grid-cols-2 gap-3">
@@ -1278,9 +1251,9 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           {/* Amenities */}
           {property.amenities && property.amenities.length > 0 && (
             <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
-              <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-4">
+              <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-4">
                 {isRtl ? 'المميزات والخدمات' : 'Amenities'}
-              </h3>
+              </h2>
               <div className="flex flex-wrap gap-2.5">
                 {property.amenities.map((a) => (
                   <span
@@ -1299,10 +1272,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm space-y-6">
             {property.paymentPlans && property.paymentPlans.length > 0 && (
               <div>
-                <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-3 flex items-center gap-2">
+                <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white mb-3 flex items-center gap-2">
                   <CreditCard size={18} className="text-accent-500" aria-hidden="true" />
                   <span>{isRtl ? 'خطط السداد' : 'Payment Plans'}</span>
-                </h3>
+                </h2>
                 <div className="grid sm:grid-cols-2 gap-3">
                   {property.paymentPlans.map((pl, idx) => (
                     <div
@@ -1332,9 +1305,9 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
             )}
 
             <div>
-              <h3 className="font-heading font-extrabold text-base sm:text-lg text-slate-900 dark:text-white mb-3">
+              <h2 className="font-heading font-extrabold text-base sm:text-lg text-slate-900 dark:text-white mb-3">
                 {isRtl ? 'طرق الدفع المتاحة' : 'Available Payment Methods'}
-              </h3>
+              </h2>
               <div className="flex flex-wrap gap-2">
                 {property.paymentMethods?.map((m) => (
                   <span
@@ -1358,10 +1331,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
             <section className="bg-gradient-to-br from-brand-50/80 via-white to-accent-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-brand-950/40 rounded-3xl border border-slate-200/90 dark:border-slate-800 p-6 shadow-sm">
               <div className="flex flex-wrap items-start justify-between gap-3 mb-2">
                 <div>
-                  <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
+                  <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
                     <Calculator size={18} className="text-accent-500" aria-hidden="true" />
                     <span>{isRtl ? 'حاسبة التقسيط (تقديرية)' : 'Installment Estimate'}</span>
-                  </h3>
+                  </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     {isRtl
                       ? 'تقدير بأقساط متساوية بدون فوائد — للاسترشاد فقط، مش سعر رسمي.'
@@ -1410,7 +1383,7 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                     onChange={(e) => setCalcDown(Number(e.target.value))}
                     className="w-full accent-brand-600 cursor-pointer"
                   />
-                  <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums">
+                  <div className="flex justify-between text-[10px] text-slate-600 dark:text-slate-400 mt-1 tabular-nums">
                     <span>0%</span>
                     <span>25%</span>
                     <span>50%</span>
@@ -1437,7 +1410,7 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                     onChange={(e) => setCalcYears(Number(e.target.value))}
                     className="w-full accent-accent-500 cursor-pointer"
                   />
-                  <div className="flex justify-between text-[10px] text-slate-400 mt-1 tabular-nums">
+                  <div className="flex justify-between text-[10px] text-slate-600 dark:text-slate-400 mt-1 tabular-nums">
                     <span>1</span>
                     <span>7</span>
                     <span>15</span>
@@ -1481,12 +1454,12 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           <section className="space-y-4">
             {property.contactPhone && (
               <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
-                <h3 className="font-heading font-extrabold text-base sm:text-lg text-slate-900 dark:text-white mb-3">
+                <h2 className="font-heading font-extrabold text-base sm:text-lg text-slate-900 dark:text-white mb-3">
                   {isRtl ? 'تواصل مع البائع' : 'Contact the seller'}
-                </h3>
+                </h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <a
-                    href={`https://wa.me/${(property.contactPhone || '').replace(/\D/g, '')}?text=${encodeURIComponent(
+                    href={`https://wa.me/${normalizeWhatsAppPhone(property.contactPhone || '')}?text=${encodeURIComponent(
                       isRtl
                         ? `مرحبًا، مهتم بالعقار ${property.unitCode || property.title}`
                         : `Hi, I'm interested in ${property.unitCode || property.title}`
@@ -1528,9 +1501,9 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
           <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 shadow-sm">
             <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
               <div className="flex items-center gap-2.5">
-                <h3 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white">
+                <h2 className="font-heading font-extrabold text-lg text-slate-900 dark:text-white">
                   {isRtl ? 'التقييمات' : 'Reviews'}
-                </h3>
+                </h2>
                 {reviews.length > 0 && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 text-xs font-black">
                     <Star size={14} fill="currentColor" aria-hidden="true" />
@@ -1551,9 +1524,10 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                   <button
                     key={n}
                     type="button"
+                    role="radio"
+                    aria-checked={reviewRating === n}
                     onClick={() => setReviewRating(n)}
                     aria-label={isRtl ? `${n} نجوم من 5` : `${n} stars out of 5`}
-                    aria-pressed={reviewRating === n}
                     className="min-w-[44px] min-h-[44px] p-2 flex items-center justify-center cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-400 rounded-xl transition-transform active:scale-95"
                   >
                     <Star
@@ -1565,10 +1539,15 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                   </button>
                 ))}
               </div>
+              <label htmlFor="property-review-comment" className="sr-only">
+                {isRtl ? 'اكتب تعليقك عن الإعلان' : 'Write your review'}
+              </label>
               <textarea
+                id="property-review-comment"
                 value={reviewComment}
                 onChange={(e) => setReviewComment(e.target.value)}
                 rows={2}
+                aria-label={isRtl ? 'اكتب تعليقك عن الإعلان' : 'Write your review'}
                 placeholder={isRtl ? 'اكتب تعليقك عن الإعلان...' : 'Write your review...'}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-sm outline-none focus:ring-2 focus:ring-brand-500"
               />
@@ -1657,7 +1636,7 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                   setReportOpen(true);
                 }}
                 disabled={reporting}
-                className="w-full text-center text-xs font-bold text-slate-400 hover:text-rose-500 transition-colors py-2 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                className="w-full text-center text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors py-2 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 <Flag size={13} aria-hidden="true" />
                 <span>{isRtl ? 'بلّغ عن هذا الإعلان' : 'Report this listing'}</span>
@@ -1668,10 +1647,13 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                 className="bg-rose-50/60 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/60 rounded-2xl p-4 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-rose-800 dark:text-rose-300 flex items-center gap-1.5">
+                  <label
+                    htmlFor="property-report-reason"
+                    className="text-sm font-bold text-rose-800 dark:text-rose-300 flex items-center gap-1.5"
+                  >
                     <AlertCircle size={15} aria-hidden="true" />
                     <span>{isRtl ? 'سبب البلاغ عن الإعلان' : 'Reason for reporting this listing'}</span>
-                  </span>
+                  </label>
                   <button
                     type="button"
                     onClick={() => setReportOpen(false)}
@@ -1682,10 +1664,12 @@ Images: ${property.images?.length ? property.images.join(', ') : property.imageU
                   </button>
                 </div>
                 <textarea
+                  id="property-report-reason"
                   value={reportReason}
                   onChange={(e) => setReportReason(e.target.value)}
                   rows={2}
                   required
+                  aria-label={isRtl ? 'سبب البلاغ عن الإعلان' : 'Reason for reporting this listing'}
                   placeholder={
                     isRtl
                       ? 'اكتب سبب البلاغ (معلومات خاطئة، سعر غير دقيق، إعلان مكرر...)'

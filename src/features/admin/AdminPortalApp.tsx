@@ -172,6 +172,7 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
         if (!prev) return prev;
         const next = updater(prev);
         const neonService = prev.metrics.servicesHealth.find((s) => s.id === 'neon_postgres');
+        const storageService = prev.metrics.servicesHealth.find((s) => s.id === 'object_storage');
         const nextMetrics = computeOverviewMetrics({
           users: next.users,
           properties: next.properties,
@@ -184,6 +185,8 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
           neonOnline: neonService?.status === 'healthy',
           neonLatencyMs: neonService?.latencyMs,
           aiHealth: aiHealthCache,
+          storageHealth: storageService,
+          remoteServicesHealth: prev.metrics.servicesHealth,
         });
         return { ...next, metrics: nextMetrics };
       });
@@ -649,7 +652,7 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
             <div className="min-w-0">
               <div className="text-sm font-black tracking-wider leading-none truncate">HETTETY</div>
               <div className="text-[10px] font-extrabold text-accent-400 mt-0.5 tracking-wider">
-                ADMIN OS v4
+                {isRtl ? 'نظام الإدارة v4' : 'ADMIN OS v4'}
               </div>
             </div>
           )}
@@ -668,7 +671,15 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
           <button
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
-            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={
+              sidebarCollapsed
+                ? isRtl
+                  ? 'توسيع القائمة الجانبية'
+                  : 'Expand sidebar'
+                : isRtl
+                ? 'طي القائمة الجانبية'
+                : 'Collapse sidebar'
+            }
             className="p-1.5 rounded-lg text-brand-200 hover:bg-white/10 cursor-pointer"
           >
             {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
@@ -842,7 +853,9 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
             </button>
 
             <div className="flex items-center gap-1.5 text-xs min-w-0">
-              <span className="hidden sm:inline font-bold text-slate-400">HETTETY Admin OS</span>
+              <span className="hidden sm:inline font-bold text-slate-600 dark:text-slate-400">
+                {isRtl ? 'إدارة حِتّتي' : 'HETTETY Admin OS'}
+              </span>
               <BreadcrumbChevron size={14} className="hidden sm:inline text-slate-300 dark:text-slate-600 shrink-0" />
               <span className="font-black text-slate-900 dark:text-white truncate">
                 {isRtl ? currentNav.labelAr : currentNav.labelEn}
@@ -1137,6 +1150,7 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
               <input
                 ref={commandInputRef}
                 type="text"
+                aria-label={isRtl ? 'بحث في أوامر لوحة الإدارة' : 'Search admin commands'}
                 value={commandQuery}
                 onChange={(e) => setCommandQuery(e.target.value)}
                 placeholder={
@@ -1144,12 +1158,13 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
                     ? 'اكتب اسم وحدة، عقار، أو بريد مستخدم للانتقال فوراً...'
                     : 'Type a module, property title, or user email to jump...'
                 }
-                className="flex-1 bg-transparent text-sm font-medium text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
+                className="flex-1 bg-transparent text-sm font-medium text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none"
               />
               <button
                 type="button"
+                aria-label={isRtl ? 'إغلاق لوحة الأوامر' : 'Close command palette'}
                 onClick={() => setCommandOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                className="p-1 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -1159,7 +1174,7 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
               {/* Modules */}
               {commandResults.modules.length > 0 && (
                 <div className="space-y-1">
-                  <div className="px-2.5 text-[10px] font-bold uppercase text-slate-400">
+                  <div className="px-2.5 text-[10px] font-bold uppercase text-slate-500 dark:text-slate-400">
                     {isRtl ? 'وحدات بوابة الإدارة' : 'Admin Modules'}
                   </div>
                   {commandResults.modules.map((mod) => (

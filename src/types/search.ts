@@ -39,11 +39,3 @@ export interface RankedPropertyResult {
   explanationEn: string;
   explanationAr: string;
 }
-
-export interface SearchQueryResult {
-  query: string;
-  parsedFilters: StructuredSearchFilters;
-  results: RankedPropertyResult[];
-  totalMatches: number;
-  processingTimeMs: number;
-}

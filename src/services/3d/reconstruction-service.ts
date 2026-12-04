@@ -21,8 +21,7 @@ const STORAGE_KEY = 'hettety_3d_cached_jobs_view';
 const COLLECTION_NAME = 'reconstruction_jobs';
 
 // Client-side read-only cached view of jobs
-export const cachedJobView = new Map<string, ReconstructionJob>();
-export const activeJobs = cachedJobView; // Backwards compatibility alias
+const cachedJobView = new Map<string, ReconstructionJob>();
 
 const listeners = new Map<string, Set<(job: ReconstructionJob) => void>>();
 const firestoreUnsubs = new Map<string, () => void>();
@@ -171,10 +170,6 @@ export const createReconstructionJob = (params: CreateJobParams): Reconstruction
 
 export const getReconstructionJob = (jobId: string): ReconstructionJob | null => {
   return cachedJobView.get(jobId) || null;
-};
-
-export const listJobsForProperty = (propertyId: string): ReconstructionJob[] => {
-  return Array.from(cachedJobView.values()).filter(j => j.propertyId === propertyId);
 };
 
 /**

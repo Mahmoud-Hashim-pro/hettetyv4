@@ -22,7 +22,7 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
 };
 
 /** Resolves the configured Neon PostgreSQL connection string if valid. */
-export function getNeonDatabaseUrl(): string | null {
+function getNeonDatabaseUrl(): string | null {
   const raw = (
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
@@ -166,6 +166,8 @@ const BOOTSTRAP_STATEMENTS: string[] = [
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `DELETE FROM media_assets a USING media_assets b WHERE a.ctid < b.ctid AND a.storage_key IS NOT NULL AND a.storage_key = b.storage_key`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_storage_key ON media_assets (storage_key)`,
   `CREATE TABLE IF NOT EXISTS reconstruction_jobs (
     id TEXT PRIMARY KEY,
     property_id TEXT,
@@ -342,7 +344,7 @@ export async function ensureNeonSchema(): Promise<void> {
   await schemaInitPromise;
 }
 
-export interface NeonHealthProbe {
+interface NeonHealthProbe {
   healthy: boolean;
   latencyMs: number;
   configured: boolean;
@@ -373,7 +375,7 @@ export async function probeNeonHealth(): Promise<NeonHealthProbe> {
   }
 }
 
-export interface NeonRateLimitOptions {
+interface NeonRateLimitOptions {
   ip: string;
   userId?: string;
   task?: string;
@@ -383,7 +385,7 @@ export interface NeonRateLimitOptions {
   windowMs: number;
 }
 
-export interface NeonRateLimitResult {
+interface NeonRateLimitResult {
   allowed: boolean;
   remaining: number;
   retryAfterSeconds: number;
@@ -522,7 +524,7 @@ export async function checkNeonDistributedRateLimit(
 const MAX_DEV_AUDIT_LOGS = 250;
 const inMemoryAuditLogs: AuditLogEntry[] = [];
 
-export interface WriteAuditLogInput {
+interface WriteAuditLogInput {
   actorId: string;
   actorEmail: string;
   actorRole: AdminRole;

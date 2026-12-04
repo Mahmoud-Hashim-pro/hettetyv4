@@ -4,12 +4,17 @@
  * durable cancellation/retries via Redis Streams, and Firestore real-time status subscriptions.
  */
 
-import { auth, db } from '../../firebase';
-import { ReconstructionJob, ThreeDTour } from '../../types';
+import { ReconstructionJob } from '../../types';
+import {
+  dispatchTestApiModule,
+  isBrowserHttpRuntime,
+  isTestOrSsrRuntime,
+  postJsonWithAuth,
+  resolveAuthContext,
+} from '../shared/apiTransport';
 import {
   createReconstructionJob,
   getReconstructionJob,
-  updateJobStatus,
   cancelReconstructionJob,
   retryReconstructionJob,
   subscribeToJob,
@@ -39,21 +44,9 @@ export class ReconstructionApiClient {
   static async submitJob(params: SubmitReconstructionParams): Promise<ReconstructionApiResult> {
     const { propertyId, files, type, referenceAnchors, idempotencyKey, onProgress } = params;
 
-    const currentUid = auth?.currentUser?.uid || (process.env.NODE_ENV === 'test' ? 'test-owner-uid' : '');
+    const { uid: currentUid, token: authToken } = await resolveAuthContext('test-owner-uid');
     if (!currentUid) {
       throw new Error('AUTHENTICATION_REQUIRED: User must be signed in to submit 3D reconstruction jobs.');
-    }
-
-    let authToken = '';
-    if (auth?.currentUser) {
-      try {
-        authToken = await auth.currentUser.getIdToken();
-      } catch (tokenErr) {
-        console.debug('Failed to acquire Firebase ID token:', tokenErr);
-      }
-    }
-    if (!authToken && process.env.NODE_ENV === 'test') {
-      authToken = currentUid;
     }
 
     if (!files || files.length === 0) {
@@ -67,42 +60,27 @@ export class ReconstructionApiClient {
     // 1. Authoritative Job Creation & Signed Upload URLs via Control Plane API
     let controlJob: any = null;
     let signedUploads: Array<{ id: string; uploadUrl: string; storagePath: string }> = [];
+    const createJobPayload = {
+      propertyId,
+      files: files.map((f) => ({ name: f.name, sizeBytes: f.size, mimeType: f.type })),
+      type,
+      scaleReferences: referenceAnchors,
+      idempotencyKey,
+    };
 
     // Attempt control plane call via HTTP fetch in browser
-    if (typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-      const res = await fetch('/api/reconstruction?action=create-job', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-        },
-        body: JSON.stringify({
-          propertyId,
-          files: files.map((f) => ({ name: f.name, sizeBytes: f.size, mimeType: f.type })),
-          type,
-          scaleReferences: referenceAnchors,
-          idempotencyKey,
-        }),
+    if (isBrowserHttpRuntime()) {
+      const body = await postJsonWithAuth<any>('/api/reconstruction?action=create-job', createJobPayload, {
+        token: authToken,
+        extraHeaders: idempotencyKey ? { 'idempotency-key': idempotencyKey } : undefined,
+        errorPrefix: 'RECONSTRUCTION_JOB_CREATION_FAILED',
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }));
-        throw new Error(`RECONSTRUCTION_JOB_CREATION_FAILED: ${err.error || res.statusText}`);
-      }
-      const body = await res.json();
       controlJob = body.job;
       signedUploads = body.signedUploadUrls || [];
-    } else if (typeof window === 'undefined' || process.env.NODE_ENV === 'test') {
+    } else if (isTestOrSsrRuntime()) {
       // Direct invocation fallback ONLY for SSR / testing / unit runs
       try {
-        const apiModulePath = '../../../api/reconstruction';
-        const { default: handler } = await import(/* @vite-ignore */ apiModulePath);
-        let jsonRes: any = null;
-        const mockRes = {
-          status: () => ({ json: (d: any) => { jsonRes = d; } }),
-          json: (d: any) => { jsonRes = d; },
-        };
-        await handler({
+        const { data: jsonRes } = await dispatchTestApiModule<any>('../../../api/reconstruction', {
           method: 'POST',
           query: { action: 'create-job' },
           headers: {
@@ -110,14 +88,8 @@ export class ReconstructionApiClient {
             'x-user-id': currentUid,
             ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
           },
-          body: {
-            propertyId,
-            files: files.map((f) => ({ name: f.name, sizeBytes: f.size, mimeType: f.type })),
-            type,
-            scaleReferences: referenceAnchors,
-            idempotencyKey,
-          },
-        }, mockRes);
+          body: createJobPayload,
+        });
 
         if (jsonRes && jsonRes.job) {
           controlJob = jsonRes.job;
@@ -222,36 +194,23 @@ export class ReconstructionApiClient {
     }
 
     // 4. Notify backend control plane: verify uploads, seal manifest, and enqueue to Redis worker
-    if (typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-      const res = await fetch('/api/reconstruction?action=complete-uploads', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          jobId: job.id,
-          propertyId,
-          uploadedAssetIds,
-        }),
+    const completePayload = {
+      jobId: job.id,
+      propertyId,
+      uploadedAssetIds,
+    };
+    if (isBrowserHttpRuntime()) {
+      await postJsonWithAuth('/api/reconstruction?action=complete-uploads', completePayload, {
+        token: authToken,
+        errorPrefix: 'COMPLETE_UPLOADS_FAILED',
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }));
-        throw new Error(`COMPLETE_UPLOADS_FAILED: ${err.error || res.statusText}`);
-      }
-    } else if (typeof window === 'undefined' || process.env.NODE_ENV === 'test') {
-      const { default: handler } = await import('../../../api/reconstruction');
-      const mockRes = { status: () => ({ json: () => {} }), json: () => {} };
-      await handler({
+    } else if (isTestOrSsrRuntime()) {
+      await dispatchTestApiModule('../../../api/reconstruction', {
         method: 'POST',
         query: { action: 'complete-uploads' },
         headers: { authorization: `Bearer ${authToken}`, 'x-user-id': currentUid },
-        body: {
-          jobId: job.id,
-          propertyId,
-          uploadedAssetIds,
-        },
-      }, mockRes);
+        body: completePayload,
+      });
     }
 
     if (onProgress) {
@@ -267,15 +226,8 @@ export class ReconstructionApiClient {
   static async cancelJob(jobId: string): Promise<boolean> {
     try {
       if (typeof fetch !== 'undefined' && process.env.NODE_ENV !== 'test') {
-        const token = await auth?.currentUser?.getIdToken().catch(() => '');
-        await fetch('/api/reconstruction?action=cancel', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ jobId }),
-        });
+        const { token } = await resolveAuthContext();
+        await postJsonWithAuth('/api/reconstruction?action=cancel', { jobId }, { token });
       }
     } catch (e) {
       console.debug('Control plane cancel note:', e);
@@ -288,32 +240,16 @@ export class ReconstructionApiClient {
    */
   static async retryJob(jobId: string): Promise<ReconstructionJob | null> {
     try {
-      if (typeof fetch !== 'undefined' && typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-        const token = await auth?.currentUser?.getIdToken().catch(() => '');
-        await fetch('/api/reconstruction?action=retry', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ jobId }),
-        });
-      } else if (typeof window === 'undefined' || process.env.NODE_ENV === 'test') {
-        const apiModulePath = '../../../api/reconstruction';
-        const { default: handler } = await import(/* @vite-ignore */ apiModulePath);
-        const token = auth?.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
-        const currentUid = auth?.currentUser?.uid || 'test-owner-uid';
-        let jsonRes: any = null;
-        const mockRes = {
-          status: () => ({ json: (d: any) => { jsonRes = d; } }),
-          json: (d: any) => { jsonRes = d; },
-        };
-        await handler({
+      const { uid, token } = await resolveAuthContext('test-owner-uid');
+      if (isBrowserHttpRuntime()) {
+        await postJsonWithAuth('/api/reconstruction?action=retry', { jobId }, { token });
+      } else if (isTestOrSsrRuntime()) {
+        await dispatchTestApiModule('../../../api/reconstruction', {
           method: 'POST',
           query: { action: 'retry' },
-          headers: { authorization: `Bearer ${token || currentUid}`, 'x-user-id': currentUid },
+          headers: { authorization: `Bearer ${token || uid}`, 'x-user-id': uid },
           body: { jobId },
-        }, mockRes);
+        });
       }
     } catch (e) {
       console.debug('Control plane retry note:', e);

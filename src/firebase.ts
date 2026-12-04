@@ -22,7 +22,6 @@ import {
 } from './infrastructure/neon/NeonAuthRepository';
 
 export { neonClient, getAuthToken };
-export const isNeonBackend = true;
 
 // -----------------------------------------------------------------------------
 // Types (Zero Firebase SDK dependency)

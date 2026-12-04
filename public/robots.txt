@@ -1,6 +1,7 @@
 # HETTETY Real Estate Platform — Search Engine Crawl Directives
 User-agent: *
 Allow: /
+Allow: /api/storage
 Disallow: /api/
 Disallow: /admin
 Disallow: /admin/

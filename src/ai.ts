@@ -60,7 +60,7 @@ export class AIRequestError extends Error {
 }
 
 /** True for transient "try again later" errors (overload / rate limit). */
-export function isOverloadedError(err: any): boolean {
+function isOverloadedError(err: any): boolean {
   if (err instanceof AIRequestError) {
     return err.transient && (err.status === 429 || err.status === 503 || err.status === 502 || err.status === 504);
   }
@@ -277,7 +277,7 @@ export async function generateContentResilient(params: GenerateParams): Promise<
  * History lives here in the browser and is replayed to the stateless endpoint
  * on every turn.
  */
-export function createChat(
+function createChat(
   opts: { config?: { systemInstruction?: string }; history?: Message[]; model?: string; task?: AITask } = {}
 ) {
   const history: Message[] = [...(opts.history || [])];
@@ -299,7 +299,7 @@ export function createChat(
   };
 }
 
-export type Chat = ReturnType<typeof createChat>;
+type Chat = ReturnType<typeof createChat>;
 
 /** User-facing message for AI failures, localized in Arabic & English with clear cause classification. */
 export function aiErrorMessage(err: any, isRtl: boolean): string {
@@ -333,9 +333,6 @@ export function aiErrorMessage(err: any, isRtl: boolean): string {
     : 'Something went wrong reaching the AI assistant. Please check your connection and try again.';
 }
 
-/** Marker the AI emits when the user asks to view a property in 3D. */
-export const SHOW_3D_MARKER = '[SHOW_3D]';
-
 /** Strips a 3D marker (with optional :id payload) from an AI reply. */
 export function extract3DMarker(text: string): { cleanText: string; show3D: boolean; propertyId: string | null } {
   const match = text.match(/\[SHOW_3D(?::([^\]\s]+))?\]/);
@@ -346,9 +343,6 @@ export function extract3DMarker(text: string): { cleanText: string; show3D: bool
     propertyId: match[1] || null,
   };
 }
-
-/** Marker the AI advisor emits when extracting or updating the user's financial profile. */
-export const ADVISOR_STATE_MARKER = '[ADVISOR_STATE:';
 
 /**
  * Extracts and parses any [ADVISOR_STATE:{...}] payload from an AI advisor message,

@@ -19,11 +19,16 @@ import {
   Waves,
 } from 'lucide-react';
 import { Property } from '../../../types';
-import { PROPERTY_TYPES, FINISHING_OPTIONS } from '../../../components/add-listing-page';
 import {
-  getPricePerSqm,
-  hasReal3DTour,
-} from '../../../core/use-cases/FilterPropertiesUseCase';
+  availabilityInfo,
+  finishingLabel as formatFinishingLabel,
+  priceLabel,
+  pricePeriodSuffix,
+  pricePerSqm as computePricePerSqm,
+  tourKind,
+  tourLabel,
+  typeLabel,
+} from '../../../shared/utils/propertyFormatters';
 
 export interface ReshapedPropertyCardProps {
   property: Property;
@@ -37,41 +42,6 @@ export interface ReshapedPropertyCardProps {
   onOpenProject?: (compoundName: string) => void;
   t: any;
   isRtl: boolean;
-}
-
-function localizedOption(
-  list: Array<{ value: string; ar: string; en: string }>,
-  value: string | undefined,
-  isRtl: boolean
-): string {
-  if (!value) return '';
-  const match = list.find((o) => o.value.toLowerCase() === value.toLowerCase());
-  return match ? (isRtl ? match.ar : match.en) : value;
-}
-
-function formatPriceLabel(property: Property, isRtl: boolean): string {
-  const currency = property.currency || 'EGP';
-  if (property.price && property.price > 0) {
-    return `${property.price.toLocaleString()} ${currency}`;
-  }
-  if (property.projectPriceFrom && property.projectPriceFrom > 0) {
-    const amount = `${property.projectPriceFrom.toLocaleString()} ${currency}`;
-    return isRtl ? `يبدأ من ${amount}` : `Project from ${amount}`;
-  }
-  return isRtl ? 'السعر عند الطلب' : 'Price on request';
-}
-
-function periodSuffix(period: Property['pricePeriod'], isRtl: boolean): string {
-  switch (period) {
-    case 'night':
-      return isRtl ? ' / ليلة' : ' / night';
-    case 'week':
-      return isRtl ? ' / أسبوع' : ' / week';
-    case 'month':
-      return isRtl ? ' / شهر' : ' / month';
-    default:
-      return '';
-  }
 }
 
 function formatPaymentSnippet(property: Property, isRtl: boolean): string | null {
@@ -96,26 +66,6 @@ function formatPaymentSnippet(property: Property, isRtl: boolean): string | null
   return null;
 }
 
-function getAvailabilityBadge(
-  availability: Property['availability'],
-  status: Property['status'],
-  isRtl: boolean
-): { label: string; colorClass: string } | null {
-  if (availability === 'Sold') {
-    return {
-      label: status === 'For Rent' ? (isRtl ? 'مؤجَّر' : 'Rented') : isRtl ? 'مباع' : 'Sold',
-      colorClass: 'bg-rose-600/95',
-    };
-  }
-  if (availability === 'Reserved') {
-    return {
-      label: isRtl ? 'محجوز' : 'Reserved',
-      colorClass: 'bg-amber-500/95',
-    };
-  }
-  return null;
-}
-
 export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
   property,
   variant = 'grid',
@@ -126,38 +76,34 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
   isComparing = false,
   onClick,
   onOpenProject,
-  t,
+  t = {},
   isRtl,
 }) => {
   const isList = variant === 'list';
-  const hasReal3D = hasReal3DTour(property);
+  const kind = tourKind(property);
+  const hasReal3D = kind === 'walkthrough';
   const has360 = Array.isArray(property.panoramas) && property.panoramas.length > 0;
   const hasPhotoRelief = Array.isArray(property.images) && property.images.length > 1;
   const isVerified =
     property.verificationStatus === 'Verified' ||
     (property.verificationStatus === undefined && property.isVerified === true);
-  const honestTourLabel = hasReal3D
-    ? isRtl
-      ? 'ادخل الجولة'
-      : 'Walk through it'
-    : has360
-      ? isRtl
-        ? 'جولة 360°'
-        : '360° tour'
-      : isRtl
-        ? 'معاينة صور'
-        : 'Photo preview';
+  const honestTourLabel = tourLabel(kind, isRtl);
 
+  const rawPricePerSqm =
+    property.status !== 'For Rent' ? computePricePerSqm(property) : null;
   const pricePerSqm =
-    property.status !== 'For Rent' ? getPricePerSqm(property) : null;
+    rawPricePerSqm !== null && Number.isFinite(rawPricePerSqm) ? rawPricePerSqm : null;
   const paymentSnippet = formatPaymentSnippet(property, isRtl);
-  const availabilityBadge = getAvailabilityBadge(
-    property.availability,
-    property.status,
-    isRtl
-  );
-  const propertyTypeLabel = localizedOption(PROPERTY_TYPES, property.propertyType, isRtl);
-  const finishingLabel = localizedOption(FINISHING_OPTIONS, property.finishing, isRtl);
+  const availability = availabilityInfo(property.availability, property.status, isRtl);
+  const availabilityBadge = availability.taken
+    ? {
+        label: availability.label,
+        colorClass:
+          property.availability === 'Sold' ? 'bg-rose-600/95' : 'bg-amber-500/95',
+      }
+    : null;
+  const propertyTypeLabel = typeLabel(property.propertyType, isRtl);
+  const finishingLabel = formatFinishingLabel(property.finishing, isRtl);
   const currency = property.currency || 'EGP';
 
   const schemaAvailability =
@@ -166,6 +112,23 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
       : property.availability === 'Reserved'
         ? 'https://schema.org/LimitedAvailability'
         : 'https://schema.org/InStock';
+
+  const mediaVisual = property.imageUrl ? (
+    <img
+      src={property.imageUrl}
+      alt={property.title || (isRtl ? 'صورة العقار' : 'Property image')}
+      itemProp="image"
+      loading="lazy"
+      className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-105"
+    />
+  ) : (
+    <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-500 dark:text-slate-400">
+      <Building2 size={42} aria-hidden="true" />
+      <span className="text-xs font-bold">
+        {isRtl ? 'لا توجد صورة بعد' : 'No photo yet'}
+      </span>
+    </div>
+  );
 
   return (
     <article
@@ -182,26 +145,25 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
 
       {/* Media Section */}
       <div
-        onClick={onClick}
         className={`relative overflow-hidden bg-slate-100 dark:bg-slate-800 shrink-0 ${
-          onClick ? 'cursor-pointer' : ''
-        } ${isList ? 'h-60 md:h-auto md:w-80 lg:w-96' : 'h-60 sm:h-64 w-full'}`}
+          isList ? 'h-60 md:h-auto md:w-80 lg:w-96' : 'h-60 sm:h-64 w-full'
+        }`}
       >
-        {property.imageUrl ? (
-          <img
-            src={property.imageUrl}
-            alt={property.title || (isRtl ? 'صورة العقار' : 'Property image')}
-            itemProp="image"
-            loading="lazy"
-            className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-105"
-          />
+        {onClick ? (
+          <button
+            type="button"
+            onClick={onClick}
+            aria-label={
+              isRtl
+                ? `عرض تفاصيل ${property.title}`
+                : `View details for ${property.title}`
+            }
+            className="block w-full h-full text-start cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-400"
+          >
+            {mediaVisual}
+          </button>
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400">
-            <Building2 size={42} aria-hidden="true" />
-            <span className="text-xs font-bold">
-              {isRtl ? 'لا توجد صورة بعد' : 'No photo yet'}
-            </span>
-          </div>
+          mediaVisual
         )}
 
         {/* Gradient vignette for crisp badge readability */}
@@ -219,7 +181,7 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
         )}
 
         {/* Top-Start Honest Badges */}
-        <div className="absolute top-3.5 start-3.5 z-10 flex flex-wrap items-center gap-1.5 max-w-[calc(100%-64px)]">
+        <div className="absolute top-3.5 start-3.5 z-10 flex flex-wrap items-center gap-1.5 max-w-[calc(100%-64px)] pointer-events-none">
           <span
             className={`px-3 py-1 rounded-full text-[11px] font-black tracking-wide shadow-sm ${
               property.status === 'For Sale'
@@ -235,12 +197,12 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
           {isVerified ? (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-600/95 text-white text-[11px] font-bold shadow-sm backdrop-blur-sm">
               <ShieldCheck size={12} aria-hidden="true" />
-              <span>{isRtl ? 'مستندات تمت مراجعتها' : 'Documents reviewed'}</span>
+              <span>{t.listing_review_done || (isRtl ? 'مستندات تمت مراجعتها' : 'Documents reviewed')}</span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-800/90 text-slate-100 border border-white/15 text-[11px] font-bold shadow-sm backdrop-blur-sm">
               <Clock size={12} aria-hidden="true" />
-              <span>{isRtl ? 'لم تتم المراجعة' : 'Not reviewed'}</span>
+              <span>{t.listing_review_pending || (isRtl ? 'لم تتم المراجعة' : 'Not reviewed')}</span>
             </span>
           )}
 
@@ -295,7 +257,7 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
         )}
 
         {/* Bottom Media Overlay: Price/m² pill + Quick 3D / Compare Actions */}
-        <div className="absolute bottom-3 inset-x-3.5 z-10 flex items-end justify-between gap-2">
+        <div className="absolute bottom-3 inset-x-3.5 z-10 flex items-end justify-between gap-2 pointer-events-none">
           <div className="flex flex-wrap items-center gap-1.5">
             {pricePerSqm !== null && (
               <span className="px-2.5 py-1 rounded-lg bg-brand-950/80 backdrop-blur-md border border-white/15 text-white text-[11px] font-bold tabular-nums">
@@ -310,8 +272,8 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onView3D && (hasReal3D || has360 || hasPhotoRelief) && (
+          <div className="flex items-center gap-1.5 shrink-0 pointer-events-auto">
+            {onView3D && kind !== 'single' && (hasReal3D || has360 || hasPhotoRelief) && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -393,7 +355,7 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
               </span>
             ))}
           {property.developer && (
-            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate max-w-[150px]">
+            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate max-w-[150px]">
               · {property.developer}
             </span>
           )}
@@ -403,12 +365,19 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
         <div className="flex items-start justify-between gap-3 mb-2">
           <h3
             itemProp="name"
-            onClick={onClick}
-            className={`text-base sm:text-lg font-heading font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-1 min-w-0 flex-1 ${
-              onClick ? 'cursor-pointer hover:text-accent-600 dark:hover:text-accent-400 transition-colors' : ''
-            }`}
+            className="text-base sm:text-lg font-heading font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-1 min-w-0 flex-1"
           >
-            {property.title}
+            {onClick ? (
+              <button
+                type="button"
+                onClick={onClick}
+                className="w-full text-start truncate cursor-pointer hover:text-accent-600 dark:hover:text-accent-400 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 rounded"
+              >
+                {property.title}
+              </button>
+            ) : (
+              property.title
+            )}
           </h3>
 
           <div
@@ -421,99 +390,117 @@ export const ReshapedPropertyCard: React.FC<ReshapedPropertyCardProps> = ({
             <meta itemProp="priceCurrency" content={currency} />
             <link itemProp="availability" href={schemaAvailability} />
             <div className="text-base sm:text-lg font-black text-brand-700 dark:text-accent-400 whitespace-nowrap tabular-nums">
-              {formatPriceLabel(property, isRtl)}
+              {priceLabel(property, isRtl)}
               {property.price ? (
-                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  {periodSuffix(property.pricePeriod, isRtl)}
+                <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                  {pricePeriodSuffix(property.pricePeriod, isRtl)}
                 </span>
               ) : null}
             </div>
           </div>
         </div>
 
-        {/* Location */}
+        {/* Nested Accommodation Entity for Schema.org address & floorSize validity */}
         <div
-          itemProp="address"
+          itemProp="mainEntity"
           itemScope
-          itemType="https://schema.org/PostalAddress"
-          className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-600 dark:text-slate-400 mb-3"
+          itemType="https://schema.org/Accommodation"
+          className="flex-1 flex flex-col"
         >
-          <MapPin size={14} className="text-accent-500 shrink-0" aria-hidden="true" />
-          <span itemProp="addressLocality" className="truncate font-medium">
-            {property.location}
-          </span>
-          <meta itemProp="addressCountry" content="EG" />
-        </div>
+          <meta itemProp="numberOfBedrooms" content={String(property.bedrooms ?? 0)} />
+          <meta itemProp="numberOfBathroomsTotal" content={String(property.bathrooms ?? 0)} />
 
-        {/* List-view description preview */}
-        {isList && property.description && (
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed mb-2">
-            {property.description}
-          </p>
-        )}
-
-        {/* Payment Plan + Finishing / Delivery Highlights */}
-        <div className="flex flex-wrap items-center gap-2 mb-4">
-          {paymentSnippet && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-50 dark:bg-accent-950/40 border border-accent-200/70 dark:border-accent-800/60 text-accent-700 dark:text-accent-300 text-[11px] font-bold">
-              <CreditCard size={12} aria-hidden="true" />
-              <span>{paymentSnippet}</span>
+          {/* Location */}
+          <div
+            itemProp="address"
+            itemScope
+            itemType="https://schema.org/PostalAddress"
+            className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-600 dark:text-slate-400 mb-3"
+          >
+            <MapPin size={14} className="text-accent-500 shrink-0" aria-hidden="true" />
+            <span itemProp="addressLocality" className="truncate font-medium">
+              {property.location}
             </span>
-          )}
-          {finishingLabel && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-semibold">
-              <Sparkles size={11} aria-hidden="true" />
-              <span>{finishingLabel}</span>
-            </span>
-          )}
-          {property.deliveryDate && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-semibold">
-              <Clock size={11} aria-hidden="true" />
-              <span>{property.deliveryDate}</span>
-            </span>
-          )}
-        </div>
-
-        {/* Bottom Specs Strip + View Details Action */}
-        <div className="mt-auto pt-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-4 text-slate-700 dark:text-slate-300">
-            <div className="flex items-center gap-1.5" title={t.prop_beds || 'Beds'}>
-              <BedDouble size={16} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
-              <span className="text-xs font-bold tabular-nums">
-                {`${property.bedrooms} ${t.prop_beds || (isRtl ? 'غرف' : 'Beds')}`}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5" title={t.prop_baths || 'Baths'}>
-              <Bath size={16} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
-              <span className="text-xs font-bold tabular-nums">
-                {`${property.bathrooms} ${t.prop_baths || (isRtl ? 'حمام' : 'Baths')}`}
-              </span>
-            </div>
-            <div
-              itemProp="floorSize"
-              itemScope
-              itemType="https://schema.org/QuantitativeValue"
-              className="flex items-center gap-1.5"
-            >
-              <Maximize size={15} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
-              <meta itemProp="unitCode" content="MTK" />
-              <span itemProp="value" className="text-xs font-bold tabular-nums">
-                {property.area}
-                {property.areaTo ? `–${property.areaTo}` : ''} m²
-              </span>
-            </div>
+            <meta itemProp="addressCountry" content="EG" />
           </div>
 
-          {onClick && (
-            <button
-              type="button"
-              onClick={onClick}
-              className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-brand-500"
-            >
-              <span>{isRtl ? 'التفاصيل' : 'Details'}</span>
-              <ArrowUpRight size={14} className={isRtl ? '-scale-x-100' : ''} aria-hidden="true" />
-            </button>
+          {/* List-view description preview */}
+          {isList && property.description && (
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed mb-2">
+              {property.description}
+            </p>
           )}
+
+          {/* Payment Plan + Finishing / Delivery Highlights */}
+          <div className="flex flex-wrap items-center gap-2 mb-4">
+            {paymentSnippet && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-50 dark:bg-accent-950/40 border border-accent-200/70 dark:border-accent-800/60 text-accent-700 dark:text-accent-300 text-[11px] font-bold">
+                <CreditCard size={12} aria-hidden="true" />
+                <span>{paymentSnippet}</span>
+              </span>
+            )}
+            {finishingLabel && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-semibold">
+                <Sparkles size={11} aria-hidden="true" />
+                <span>{finishingLabel}</span>
+              </span>
+            )}
+            {property.deliveryDate && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-semibold">
+                <Clock size={11} aria-hidden="true" />
+                <span>{property.deliveryDate}</span>
+              </span>
+            )}
+          </div>
+
+          {/* Bottom Specs Strip + View Details Action */}
+          <div className="mt-auto pt-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-4 text-slate-700 dark:text-slate-300">
+              <div
+                className="flex items-center gap-1.5"
+                title={t.prop_beds || (isRtl ? 'غرف' : 'Beds')}
+              >
+                <BedDouble size={16} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                <span className="text-xs font-bold tabular-nums">
+                  {`${property.bedrooms} ${t.prop_beds || (isRtl ? 'غرف' : 'Beds')}`}
+                </span>
+              </div>
+              <div
+                className="flex items-center gap-1.5"
+                title={t.prop_baths || (isRtl ? 'حمام' : 'Baths')}
+              >
+                <Bath size={16} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                <span className="text-xs font-bold tabular-nums">
+                  {`${property.bathrooms} ${t.prop_baths || (isRtl ? 'حمام' : 'Baths')}`}
+                </span>
+              </div>
+              <div
+                itemProp="floorSize"
+                itemScope
+                itemType="https://schema.org/QuantitativeValue"
+                className="flex items-center gap-1.5"
+              >
+                <Maximize size={15} className="text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                <meta itemProp="unitCode" content="MTK" />
+                <meta itemProp="value" content={String(property.area ?? 0)} />
+                <span className="text-xs font-bold tabular-nums">
+                  {property.area}
+                  {property.areaTo ? `–${property.areaTo}` : ''} {isRtl ? 'م²' : 'm²'}
+                </span>
+              </div>
+            </div>
+
+            {onClick && (
+              <button
+                type="button"
+                onClick={onClick}
+                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-brand-500"
+              >
+                <span>{isRtl ? 'التفاصيل' : 'Details'}</span>
+                <ArrowUpRight size={14} className={isRtl ? '-scale-x-100' : ''} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </article>

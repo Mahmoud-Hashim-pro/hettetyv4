@@ -2,8 +2,75 @@ import React, { createContext, useContext, useState, useMemo, useCallback } from
 import { ThreeDTour, Room } from '../../types';
 import { Vec3, calculateDistanceMeters } from '../../lib/3d/coordinates';
 import { isExternalTourUrl, isGaussianSplatUrl, isMeshAssetUrl } from '../../lib/3d/spz-parser';
+import type { TourRenderMode } from './TourControls';
 
 export type TourMode = 'gaussian' | 'mesh' | 'panorama' | 'external' | 'depth';
+
+export type BaseTourCapabilityMode = 'gaussian' | 'mesh' | 'panorama' | 'external';
+
+export interface TourCapabilities {
+  isExternal: boolean;
+  hasGaussian: boolean;
+  hasMesh: boolean;
+  hasPanorama: boolean;
+  availableModes: BaseTourCapabilityMode[];
+}
+
+/**
+ * Pure capability resolver shared by TourEngine and TourViewer without forcing a
+ * synthetic 'depth' fallback mode (TourViewer checks availability explicitly).
+ */
+export function deriveTourCapabilities(
+  tour?: ThreeDTour,
+  options: { requireExternalUrl?: boolean } = {}
+): TourCapabilities {
+  const rawExternal = Boolean(
+    tour?.source === 'matterport' ||
+      tour?.source === 'polycam' ||
+      tour?.source === 'kuula' ||
+      tour?.provider === 'matterport' ||
+      tour?.provider === 'polycam' ||
+      tour?.provider === 'kuula' ||
+      isExternalTourUrl(tour?.assetUrl, tour?.source)
+  );
+  const isExternal = options.requireExternalUrl ? rawExternal && Boolean(tour?.assetUrl) : rawExternal;
+  const hasGaussian = Boolean(
+    tour?.representation?.gaussianSplat?.url ||
+      (!isExternal && isGaussianSplatUrl(tour?.assetUrl))
+  );
+  const hasMesh = Boolean(
+    tour?.representation?.mesh?.url ||
+      (!isExternal && isMeshAssetUrl(tour?.assetUrl))
+  );
+  const hasPanorama = Boolean(
+    tour?.representation?.panorama?.url ||
+      (tour?.representation?.panorama?.urls && tour.representation.panorama.urls.length > 0)
+  );
+
+  const availableModes: BaseTourCapabilityMode[] = [];
+  if (hasGaussian) availableModes.push('gaussian');
+  if (hasMesh) availableModes.push('mesh');
+  if (hasPanorama) availableModes.push('panorama');
+  if (isExternal) availableModes.push('external');
+
+  return { isExternal, hasGaussian, hasMesh, hasPanorama, availableModes };
+}
+
+export function resolveTourMetricCalibration(
+  tour?: ThreeDTour,
+  currentMode: TourMode | TourRenderMode = 'gaussian'
+): boolean {
+  return Boolean(
+    tour?.qualityReport?.certification
+      ? tour.qualityReport.certification.metricCertified
+      : ((currentMode === 'gaussian'
+          ? tour?.representation?.gaussianSplat?.isCalibratedMetric
+          : tour?.representation?.mesh?.isCalibratedMetric) ??
+        tour?.isCalibratedMetric ??
+        tour?.representation?.mesh?.isCalibratedMetric ??
+        tour?.representation?.gaussianSplat?.isCalibratedMetric)
+  );
+}
 
 export interface TourEngineState {
   currentMode: TourMode;
@@ -38,38 +105,14 @@ export function useTourEngine(tour?: ThreeDTour, fallbackImagesCount = 0): TourE
   const rooms = useMemo(() => tour?.rooms || [], [tour]);
 
   // Determine available representations without conflating External URLs with Gaussian Splats
-  const isExternal = Boolean(
-    tour?.source === 'matterport' ||
-    tour?.source === 'polycam' ||
-    tour?.source === 'kuula' ||
-    tour?.provider === 'matterport' ||
-    tour?.provider === 'polycam' ||
-    tour?.provider === 'kuula' ||
-    isExternalTourUrl(tour?.assetUrl, tour?.source)
-  );
-  const hasGaussian = Boolean(
-    tour?.representation?.gaussianSplat?.url ||
-    (!isExternal && isGaussianSplatUrl(tour?.assetUrl))
-  );
-  const hasMesh = Boolean(
-    tour?.representation?.mesh?.url ||
-    (!isExternal && isMeshAssetUrl(tour?.assetUrl))
-  );
-  const hasPanorama = Boolean(
-    tour?.representation?.panorama?.url ||
-    (tour?.representation?.panorama?.urls && tour.representation.panorama.urls.length > 0)
-  );
+  const capabilities = useMemo(() => deriveTourCapabilities(tour), [tour]);
   const hasPhotos = fallbackImagesCount > 0;
 
   const availableModes = useMemo(() => {
-    const modes: TourMode[] = [];
-    if (hasGaussian) modes.push('gaussian');
-    if (hasMesh) modes.push('mesh');
-    if (hasPanorama) modes.push('panorama');
-    if (isExternal) modes.push('external');
+    const modes: TourMode[] = [...capabilities.availableModes];
     if (hasPhotos || modes.length === 0) modes.push('depth');
     return modes;
-  }, [hasGaussian, hasMesh, hasPanorama, isExternal, hasPhotos]);
+  }, [capabilities, hasPhotos]);
 
   const [currentMode, setCurrentMode] = useState<TourMode>(availableModes[0] || 'gaussian');
   const [activeRoomId, setActiveRoomId] = useState<string | null>(rooms[0]?.id || null);
@@ -82,16 +125,7 @@ export function useTourEngine(tour?: ThreeDTour, fallbackImagesCount = 0): TourE
     [rooms, activeRoomId]
   );
 
-  const isCalibrated = Boolean(
-    tour?.qualityReport?.certification
-      ? tour.qualityReport.certification.metricCertified
-      : ((currentMode === 'gaussian'
-          ? tour?.representation?.gaussianSplat?.isCalibratedMetric
-          : tour?.representation?.mesh?.isCalibratedMetric) ??
-        tour?.isCalibratedMetric ??
-        tour?.representation?.mesh?.isCalibratedMetric ??
-        tour?.representation?.gaussianSplat?.isCalibratedMetric)
-  );
+  const isCalibrated = resolveTourMetricCalibration(tour, currentMode);
   const scaleFactor = 1.0; // 1:1 metric scale when calibrated
 
   const setMode = useCallback(

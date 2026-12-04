@@ -30,7 +30,7 @@ import {
   countAdvancedFilters,
   DistrictFacet,
 } from '../../../core/use-cases/FilterPropertiesUseCase';
-import { PROPERTY_TYPES } from '../../../components/add-listing-page';
+import { PROPERTY_TYPES } from '../../../core/domain/catalogs';
 
 export interface SavedSearchItem {
   id: string;
@@ -71,6 +71,56 @@ const FALLBACK_DISTRICTS = [
   { value: 'Maadi', en: 'Maadi', ar: 'المعادي' },
   { value: 'Shorouk', en: 'Shorouk', ar: 'الشروق' },
 ];
+
+const KNOWN_DISTRICT_AR_LABELS: Record<string, string> = {
+  'new cairo': 'القاهرة الجديدة',
+  'fifth settlement': 'التجمع الخامس',
+  'sheikh zayed': 'الشيخ زايد',
+  'new zayed': 'زايد الجديدة',
+  '6th of october': '6 أكتوبر',
+  '6th of october city': 'مدينة 6 أكتوبر',
+  '6 october': '6 أكتوبر',
+  'october city': 'مدينة أكتوبر',
+  'north coast': 'الساحل الشمالي',
+  'sahel': 'الساحل الشمالي',
+  'new capital': 'العاصمة الإدارية',
+  'new administrative capital': 'العاصمة الإدارية الجديدة',
+  'maadi': 'المعادي',
+  'zamalek': 'الزمالك',
+  'shorouk': 'الشروق',
+  'el shorouk': 'الشروق',
+  'new heliopolis': 'هليوبوليس الجديدة',
+  'mostakbal city': 'مدينة المستقبل',
+  'nasr city': 'مدينة نصر',
+  'heliopolis': 'مصر الجديدة',
+  'madinaty': 'مدينتي',
+  'ras el hekma': 'رأس الحكمة',
+  'sidi abdel rahman': 'سيدي عبد الرحمن',
+  'new alamein': 'العلمين الجديدة',
+  'el alamein': 'العلمين',
+  'ain sokhna': 'العين السخنة',
+  'el gouna': 'الجونة',
+  'cairo': 'القاهرة',
+  'giza': 'الجيزة',
+  'alexandria': 'الإسكندرية',
+};
+
+function localizeDistrictName(rawName: string, isRtl: boolean): string {
+  const trimmed = rawName.trim();
+  if (!isRtl || !trimmed) return trimmed;
+  const direct = KNOWN_DISTRICT_AR_LABELS[trimmed.toLowerCase()];
+  if (direct) return direct;
+  if (trimmed.includes('/')) {
+    return trimmed
+      .split('/')
+      .map((part) => {
+        const clean = part.trim();
+        return KNOWN_DISTRICT_AR_LABELS[clean.toLowerCase()] || clean;
+      })
+      .join(' / ');
+  }
+  return trimmed;
+}
 
 const BEDROOM_OPTIONS = [0, 1, 2, 3, 4, 5] as const;
 const BATHROOM_OPTIONS = [0, 1, 2, 3, 4] as const;
@@ -119,7 +169,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
     if (districtFacets.length > 0) {
       return districtFacets.map((f) => ({
         value: f.name,
-        label: `${f.name} (${f.count})`,
+        label: `${localizeDistrictName(f.name, isRtl)} (${f.count})`,
       }));
     }
     return FALLBACK_DISTRICTS.map((d) => ({
@@ -236,9 +286,10 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
       });
     }
     if (criteria.district !== 'all') {
+      const districtLabel = localizeDistrictName(criteria.district, isRtl);
       chips.push({
         key: 'district',
-        label: isRtl ? `المنطقة: ${criteria.district}` : `District: ${criteria.district}`,
+        label: isRtl ? `المنطقة: ${districtLabel}` : `District: ${districtLabel}`,
         onRemove: () => patch({ district: 'all' }),
       });
     }
@@ -303,14 +354,14 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
                 }}
                 placeholder={t.prop_search}
                 aria-label={t.prop_search}
-                className="w-full h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 focus:bg-white dark:focus:bg-slate-900 focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none text-slate-900 dark:text-white ps-10 pe-8 text-xs sm:text-sm font-medium transition-all placeholder:text-slate-400"
+                className="w-full h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 focus:bg-white dark:focus:bg-slate-900 focus:ring-2 focus:ring-brand-500 focus:border-brand-500 outline-none text-slate-900 dark:text-white ps-10 pe-8 text-xs sm:text-sm font-medium transition-all placeholder:text-slate-500 dark:placeholder:text-slate-400"
               />
               {criteria.query && (
                 <button
                   type="button"
                   onClick={() => patch({ query: '', aiFilteredIds: null })}
                   aria-label={isRtl ? 'مسح نص البحث' : 'Clear search query'}
-                  className="absolute top-1/2 -translate-y-1/2 end-2.5 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-full transition-colors cursor-pointer"
+                  className="absolute top-1/2 -translate-y-1/2 end-2.5 p-1 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-full transition-colors cursor-pointer"
                 >
                   <X size={14} aria-hidden="true" />
                 </button>
@@ -729,7 +780,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
         {/* Active Filter Removable Chips */}
         {activeChips.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-            <span className="text-[11px] font-bold text-slate-400">
+            <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
               {isRtl ? 'الفلاتر النشطة:' : 'Active:'}
             </span>
             {activeChips.map((chip) => (
@@ -791,7 +842,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
                       ? `حذف البحث المحفوظ ${s.q || 'بحث'}`
                       : `Delete saved search ${s.q || 'search'}`
                   }
-                  className="text-slate-400 hover:text-rose-500 p-0.5 rounded-full cursor-pointer"
+                  className="text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 p-0.5 rounded-full cursor-pointer"
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
@@ -855,7 +906,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
                 className={`p-1.5 rounded-lg transition-all cursor-pointer ${
                   displayMode === 'grid'
                     ? 'bg-white dark:bg-slate-900 text-brand-600 dark:text-brand-400 shadow-xs'
-                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 <LayoutGrid size={16} aria-hidden="true" />
@@ -869,7 +920,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
                 className={`p-1.5 rounded-lg transition-all cursor-pointer ${
                   displayMode === 'list'
                     ? 'bg-white dark:bg-slate-900 text-brand-600 dark:text-brand-400 shadow-xs'
-                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 <List size={16} aria-hidden="true" />

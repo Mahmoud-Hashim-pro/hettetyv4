@@ -15,11 +15,13 @@ import {
 } from 'lucide-react';
 import { Property } from '../../../types';
 import { useFocusTrap } from '../../../hooks/useFocusTrap';
-import { FINISHING_OPTIONS, PAYMENT_OPTIONS } from '../../../components/add-listing-page';
 import {
-  getPricePerSqm,
-  hasReal3DTour,
-} from '../../../core/use-cases/FilterPropertiesUseCase';
+  finishingLabel,
+  paymentLabel,
+  priceLabel,
+  pricePerSqm as computePricePerSqm,
+  tourKind,
+} from '../../../shared/utils/propertyFormatters';
 
 export interface PropertyComparisonDrawerProps {
   properties: Property[];
@@ -35,12 +37,6 @@ export interface PropertyComparisonDrawerProps {
   t?: any;
 }
 
-function localizedFinishing(value: string | undefined, isRtl: boolean): string {
-  if (!value) return isRtl ? 'غير محدد' : 'Unspecified';
-  const match = FINISHING_OPTIONS.find((o) => o.value.toLowerCase() === value.toLowerCase());
-  return match ? (isRtl ? match.ar : match.en) : value;
-}
-
 function localizedPaymentSummary(property: Property, isRtl: boolean): string {
   if (Array.isArray(property.paymentPlans) && property.paymentPlans.length > 0) {
     const plan = property.paymentPlans[0];
@@ -52,10 +48,7 @@ function localizedPaymentSummary(property: Property, isRtl: boolean): string {
   }
   if (Array.isArray(property.paymentMethods) && property.paymentMethods.length > 0) {
     return property.paymentMethods
-      .map((m) => {
-        const hit = PAYMENT_OPTIONS.find((o) => o.value === m);
-        return hit ? (isRtl ? hit.ar : hit.en) : m;
-      })
+      .map((m) => paymentLabel(m, isRtl))
       .join(' · ');
   }
   return isRtl ? 'حسب الاتفاق' : 'On request';
@@ -70,7 +63,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
   onClearAll,
   onSelectProperty,
   onView3D,
-  maxItems = 3,
+  maxItems = 4,
   isRtl,
 }) => {
   const modalRef = useFocusTrap<HTMLDivElement>(isOpen, onClose);
@@ -87,8 +80,8 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
       : null;
 
     const withPpsm = displayed
-      .map((p) => ({ id: p.id, ppsm: getPricePerSqm(p) }))
-      .filter((x): x is { id: string; ppsm: number } => x.ppsm !== null);
+      .map((p) => ({ id: p.id, ppsm: computePricePerSqm(p) }))
+      .filter((x): x is { id: string; ppsm: number } => x.ppsm !== null && Number.isFinite(x.ppsm));
 
     const bestValueId =
       withPpsm.length >= 2
@@ -154,11 +147,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-bold truncate">{prop.title}</div>
                   <div className="text-[10px] text-accent-300 font-semibold truncate tabular-nums">
-                    {prop.price
-                      ? `${prop.price.toLocaleString()} ${prop.currency || 'EGP'}`
-                      : isRtl
-                        ? 'عند الطلب'
-                        : 'On request'}
+                    {priceLabel(prop, isRtl)}
                   </div>
                 </div>
                 <button
@@ -175,7 +164,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
             {Array.from({ length: emptySlotsCount }).map((_, idx) => (
               <div
                 key={`slot-${idx}`}
-                className="hidden lg:flex items-center justify-center h-12 px-4 rounded-xl border border-dashed border-white/20 text-[11px] text-slate-400 font-medium shrink-0"
+                className="hidden lg:flex items-center justify-center h-12 px-4 rounded-xl border border-dashed border-white/20 text-[11px] text-slate-300 font-medium shrink-0"
               >
                 {isRtl ? 'اختر عقاراً آخر' : 'Add unit'}
               </div>
@@ -324,13 +313,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                     {displayed.map((p) => (
                       <td key={p.id} className="p-3.5 font-black text-brand-700 dark:text-accent-400 tabular-nums">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span>
-                            {p.price
-                              ? `${p.price.toLocaleString()} ${p.currency || 'EGP'}`
-                              : isRtl
-                                ? 'السعر عند الطلب'
-                                : 'Price on request'}
-                          </span>
+                          <span>{priceLabel(p, isRtl)}</span>
                           {highlights.lowestPriceId === p.id && (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
                               {isRtl ? 'أقل سعر' : 'Lowest'}
@@ -347,11 +330,11 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                       {isRtl ? 'سعر المتر المربع' : 'Price / m²'}
                     </td>
                     {displayed.map((p) => {
-                      const ppsm = getPricePerSqm(p);
+                      const ppsm = computePricePerSqm(p);
                       const isBest = highlights.bestValueId === p.id;
                       return (
                         <td key={p.id} className="p-3.5 font-bold text-slate-900 dark:text-white tabular-nums">
-                          {ppsm !== null ? (
+                          {ppsm !== null && Number.isFinite(ppsm) ? (
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span>
                                 {ppsm.toLocaleString()} {p.currency || 'EGP'} / {isRtl ? 'م²' : 'm²'}
@@ -363,7 +346,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                               )}
                             </div>
                           ) : (
-                            <span className="text-slate-400">—</span>
+                            <span className="text-slate-500 dark:text-slate-400">—</span>
                           )}
                         </td>
                       );
@@ -407,7 +390,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                         <div className="flex items-center gap-1.5">
                           <span>
                             {p.area}
-                            {p.areaTo ? `–${p.areaTo}` : ''} m²
+                            {p.areaTo ? `–${p.areaTo}` : ''} {isRtl ? 'م²' : 'm²'}
                           </span>
                           {highlights.largestAreaId === p.id && (
                             <span className="px-2 py-0.5 rounded-full bg-brand-100 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300 text-[10px] font-black">
@@ -450,7 +433,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                     </td>
                     {displayed.map((p) => (
                       <td key={p.id} className="p-3.5 font-semibold text-slate-800 dark:text-slate-200">
-                        {localizedFinishing(p.finishing, isRtl)}
+                        {finishingLabel(p.finishing, isRtl) || (isRtl ? 'غير محدد' : 'Unspecified')}
                       </td>
                     ))}
                   </tr>
@@ -463,7 +446,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                     {displayed.map((p) => (
                       <td key={p.id} className="p-3.5 font-semibold text-slate-800 dark:text-slate-200">
                         <span className="inline-flex items-center gap-1.5">
-                          <Clock size={13} className="text-slate-400" aria-hidden="true" />
+                          <Clock size={13} className="text-slate-500 dark:text-slate-400" aria-hidden="true" />
                           <span>{p.deliveryDate || p.deliveryTimeline || (isRtl ? 'غير محدد' : 'TBD')}</span>
                         </span>
                       </td>
@@ -488,7 +471,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                       {isRtl ? 'جولة 3D الافتراضية' : '3D Tour Availability'}
                     </td>
                     {displayed.map((p) => {
-                      const real3D = hasReal3DTour(p);
+                      const real3D = tourKind(p) === 'walkthrough';
                       const pano = Array.isArray(p.panoramas) && p.panoramas.length > 0;
                       return (
                         <td key={p.id} className="p-3.5">
@@ -517,7 +500,7 @@ export const PropertyComparisonDrawer: React.FC<PropertyComparisonDrawerProps> =
                               <span>{isRtl ? 'بانوراما 360°' : '360° Panorama'}</span>
                             </span>
                           ) : (
-                            <span className="text-xs text-slate-400 font-medium">
+                            <span className="text-xs text-slate-600 dark:text-slate-400 font-medium">
                               {isRtl ? 'صور فقط' : 'Photos only'}
                             </span>
                           )}

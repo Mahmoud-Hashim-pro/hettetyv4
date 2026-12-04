@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ThreeDTour, Room } from '../../types';
 import { Vec3 } from '../../lib/3d/coordinates';
-import { isExternalTourUrl, isGaussianSplatUrl, isMeshAssetUrl } from '../../lib/3d/spz-parser';
 import { GaussianViewer } from './GaussianViewer';
 import { MeshViewer } from './MeshViewer';
 import { PanoramaViewer } from './PanoramaViewer';
@@ -10,8 +9,15 @@ import { FloorPlan } from './FloorPlan';
 import { MeasurementTool } from './MeasurementTool';
 import { RoomNavigation } from './RoomNavigation';
 import { Sparkles, Layers, Globe, Shield } from 'lucide-react';
+import {
+  TourEngineProvider,
+  useTourEngine,
+  useTourContext,
+  deriveTourCapabilities,
+  resolveTourMetricCalibration,
+} from './TourEngine';
 
-export { TourEngineProvider, useTourEngine, useTourContext } from './TourEngine';
+export { TourEngineProvider, useTourEngine, useTourContext };
 export { GaussianRenderer } from './GaussianRenderer';
 export { MeshRenderer } from './MeshRenderer';
 export { RoomNavigation } from './RoomNavigation';
@@ -30,35 +36,11 @@ export const TourViewer: React.FC<TourViewerProps> = ({
   onClose,
   isRtl = false,
 }) => {
-  // Determine available modes from representations without conflating External URLs with Gaussian Splats
-  const isExternal = Boolean(
-    (tour?.source === 'matterport' ||
-      tour?.source === 'polycam' ||
-      tour?.source === 'kuula' ||
-      tour?.provider === 'matterport' ||
-      tour?.provider === 'polycam' ||
-      tour?.provider === 'kuula' ||
-      isExternalTourUrl(tour?.assetUrl, tour?.source)) &&
-      Boolean(tour?.assetUrl)
+  const { isExternal, hasGaussian, hasMesh, hasPanorama, availableModes: baseModes } = deriveTourCapabilities(
+    tour,
+    { requireExternalUrl: true }
   );
-  const hasGaussian = Boolean(
-    tour?.representation?.gaussianSplat?.url ||
-      (!isExternal && isGaussianSplatUrl(tour?.assetUrl))
-  );
-  const hasMesh = Boolean(
-    tour?.representation?.mesh?.url ||
-      (!isExternal && isMeshAssetUrl(tour?.assetUrl))
-  );
-  const hasPanorama = Boolean(
-    tour?.representation?.panorama?.url ||
-      (tour?.representation?.panorama?.urls && tour.representation.panorama.urls.length > 0)
-  );
-
-  const availableModes: TourRenderMode[] = [];
-  if (hasGaussian) availableModes.push('gaussian');
-  if (hasMesh) availableModes.push('mesh');
-  if (hasPanorama) availableModes.push('panorama');
-  if (isExternal) availableModes.push('external');
+  const availableModes: TourRenderMode[] = baseModes;
 
   const [currentMode, setCurrentMode] = useState<TourRenderMode>(availableModes[0] || 'gaussian');
   const [activeRoomId, setActiveRoomId] = useState<string | undefined>(tour?.rooms?.[0]?.id);
@@ -192,16 +174,7 @@ export const TourViewer: React.FC<TourViewerProps> = ({
         {showMeasure && (
           <div className="absolute bottom-20 end-4 z-20 animate-fade-in">
             <MeasurementTool
-              isCalibrated={Boolean(
-                tour?.qualityReport?.certification
-                  ? tour.qualityReport.certification.metricCertified
-                  : ((currentMode === 'gaussian'
-                      ? tour?.representation?.gaussianSplat?.isCalibratedMetric
-                      : tour?.representation?.mesh?.isCalibratedMetric) ??
-                    tour?.isCalibratedMetric ??
-                    tour?.representation?.mesh?.isCalibratedMetric ??
-                    tour?.representation?.gaussianSplat?.isCalibratedMetric)
-              )}
+              isCalibrated={resolveTourMetricCalibration(tour, currentMode)}
               calibrationConfidence={
                 tour?.qualityReport?.overallScore
                   ? tour.qualityReport.overallScore / 100

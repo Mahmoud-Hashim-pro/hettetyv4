@@ -81,7 +81,7 @@ const DEFAULT_ADVISOR_PROFILE: AdvisorFinancialProfile = {
   bedrooms: 'all',
 };
 
-export const getDistrictBenchmark = (location: string, propertyType?: string) => {
+const getDistrictBenchmark = (location: string, propertyType?: string) => {
   const normLoc = (location || '').toLowerCase();
   let found = DISTRICT_BENCHMARKS['Default'];
 
@@ -491,7 +491,7 @@ export interface LocalFallbackResult {
  * verified market benchmarks, Blue-Chip developer intelligence, and live inventory
  * whenever the upstream cloud AI provider is unconfigured or temporarily unreachable.
  */
-export function generateLocalAdvisoryFallback({
+function generateLocalAdvisoryFallback({
   query: queryText,
   isRtl,
   profile,

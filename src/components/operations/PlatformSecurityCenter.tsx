@@ -45,9 +45,9 @@ export const PlatformSecurityCenter: React.FC<PlatformSecurityCenterProps> = ({
           <Activity size={20} className="text-emerald-500 animate-pulse" />
           <div>
             <div className="text-xs font-bold text-slate-900 dark:text-white">
-              {health.uptimePercent}% Uptime
+              {health.uptimePercent}% {isRtl ? 'نسبة التشغيل' : 'Uptime'}
             </div>
-            <div className="text-[10px] text-slate-400">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">
               {isRtl ? 'كفاءة تشغيلية مستمرة' : 'High Availability SLA'}
             </div>
           </div>
@@ -87,7 +87,7 @@ export const PlatformSecurityCenter: React.FC<PlatformSecurityCenterProps> = ({
               {isRtl ? 'أموال الضمان المحتجزة (Escrow)' : 'Active Escrow Liquidity'}
             </div>
             <div className="text-lg font-bold text-amber-600 dark:text-amber-400">
-              {(health.activeEscrowVolumeEGP / 1000000).toFixed(1)}M EGP
+              {(health.activeEscrowVolumeEGP / 1000000).toFixed(1)}{isRtl ? ' مليون ج.م' : 'M EGP'}
             </div>
           </div>
         </div>
@@ -112,7 +112,7 @@ export const PlatformSecurityCenter: React.FC<PlatformSecurityCenterProps> = ({
                     [{check.id}] {isRtl ? check.titleAr : check.title}
                   </span>
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-                    PASSED
+                    {isRtl ? 'مُجتاز' : 'PASSED'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">

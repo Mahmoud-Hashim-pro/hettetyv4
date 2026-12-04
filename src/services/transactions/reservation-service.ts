@@ -10,8 +10,23 @@ import {
   PaymentMethod,
   ContractTerms,
 } from '../../types';
-import { auth } from '../../firebase';
-import { mockTransactionsStore } from '../../../api/transactions';
+import {
+  isBrowserHttpRuntime,
+  postJsonWithAuth,
+  resolveAuthContext,
+} from '../shared/apiTransport';
+
+const localTransactionsStore = new Map<string, TransactionRecord>();
+
+function recordTransactionFallback(tx: TransactionRecord): void {
+  localTransactionsStore.set(tx.id, tx);
+  if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') {
+    const testBridge = (globalThis as Record<string, unknown>).__hettetyTransactionsTestStore;
+    if (testBridge instanceof Map) {
+      testBridge.set(tx.id, tx);
+    }
+  }
+}
 
 export interface CreateOfferParams {
   propertyId: string;
@@ -106,7 +121,7 @@ export const createPropertyOffer = (params: CreateOfferParams): TransactionRecor
     updatedAt: now,
   };
 
-  mockTransactionsStore.set(txId, newTx);
+  recordTransactionFallback(newTx);
   return newTx;
 };
 
@@ -114,34 +129,15 @@ export const createPropertyOffer = (params: CreateOfferParams): TransactionRecor
  * Submits property offer to backend control plane API with user authentication
  */
 export const submitPropertyOffer = async (params: CreateOfferParams): Promise<TransactionRecord> => {
-  const currentUid = auth?.currentUser?.uid || params.buyer.id;
-  let authToken = '';
-  if (auth?.currentUser) {
-    try {
-      authToken = await auth.currentUser.getIdToken();
-    } catch (e) {
-      console.debug('Failed to get auth token in submitPropertyOffer:', e);
-    }
-  }
-  if (!authToken && process.env.NODE_ENV === 'test') {
-    authToken = currentUid;
-  }
+  const { token } = await resolveAuthContext(params.buyer.id);
 
   // 1. Browser production: call backend API
-  if (typeof fetch !== 'undefined' && typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-    const res = await fetch('/api/transactions?action=create-offer', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(params),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(err.error || 'Failed to submit offer');
-    }
-    const data = await res.json();
+  if (isBrowserHttpRuntime()) {
+    const data = await postJsonWithAuth<{ transaction: TransactionRecord }>(
+      '/api/transactions?action=create-offer',
+      params,
+      { token }
+    );
     return data.transaction;
   }
 
@@ -202,7 +198,7 @@ export const submitReservationDepositRequest = (
     updatedAt: now,
   };
 
-  mockTransactionsStore.set(transaction.id, updatedTx);
+  recordTransactionFallback(updatedTx);
 
   return {
     transaction: updatedTx,
@@ -221,37 +217,18 @@ export const submitReservationDepositRequestAsync = async (
   paymentMethod: PaymentMethod,
   buyerId: string
 ): Promise<DepositPlacementResult> => {
-  const currentUid = auth?.currentUser?.uid || buyerId;
-  let authToken = '';
-  if (auth?.currentUser) {
-    try {
-      authToken = await auth.currentUser.getIdToken();
-    } catch (e) {
-      console.debug('Failed to get auth token in submitReservationDepositRequestAsync:', e);
-    }
-  }
-  if (!authToken && process.env.NODE_ENV === 'test') {
-    authToken = currentUid;
-  }
+  const { token } = await resolveAuthContext(buyerId);
 
   // 1. Browser production: call backend API
-  if (typeof fetch !== 'undefined' && typeof window !== 'undefined' && window.location?.origin && process.env.NODE_ENV !== 'test') {
-    const res = await fetch('/api/transactions?action=submit-deposit-request', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({
+  if (isBrowserHttpRuntime()) {
+    const data = await postJsonWithAuth<any>(
+      '/api/transactions?action=submit-deposit-request',
+      {
         transactionId: transaction.id,
         paymentMethod,
-      }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(err.error || 'Failed to submit deposit request');
-    }
-    const data = await res.json();
+      },
+      { token }
+    );
     return {
       transaction: data.transaction,
       requestReference: data.requestReference,

@@ -391,7 +391,7 @@ export const EgyptCorridorsSection: React.FC<EgyptCorridorsSectionProps> = ({
 };
 
 /* ============================================================================
- * 3. HomeSpotlightBannerSection — Dual Editorial Bento + Legal Vault Callout
+ * 3. HomeSpotlightBannerSection — Dual Editorial Bento + Legal Workspace Callout
  * ========================================================================== */
 
 export interface HomeSpotlightBannerSectionProps {
@@ -429,7 +429,7 @@ export const HomeSpotlightBannerSection: React.FC<HomeSpotlightBannerSectionProp
                 <Waves className="w-3.5 h-3.5" aria-hidden="true" />
                 {isRtl ? 'دليل الساحل الشمالي التفاعلي' : '3D COASTAL DISCOVERY'}
               </span>
-              <h3
+              <h2
                 className={`text-2xl sm:text-3xl font-black text-white mb-3 leading-tight ${
                   isRtl ? 'font-cairo' : 'font-heading tracking-tight'
                 }`}
@@ -437,7 +437,7 @@ export const HomeSpotlightBannerSection: React.FC<HomeSpotlightBannerSectionProp
                 {isRtl
                   ? 'ساحل حتتي — عاين شاليهك ثلاثي الأبعاد قبل الصيف'
                   : 'Sahel Hettety — Walk Through North Coast Chalets in 3D'}
-              </h3>
+              </h2>
               <p className="text-sm sm:text-base text-slate-200/90 leading-relaxed max-w-lg mb-8">
                 {isRtl
                   ? 'استكشف وحدات مراسي وهاسيندا ورأس الحكمة والعلمين، وتواصل مباشرة مع المالك مع وضوح كامل لحالة مراجعة الإعلان.'
@@ -471,7 +471,7 @@ export const HomeSpotlightBannerSection: React.FC<HomeSpotlightBannerSectionProp
                 <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                 {isRtl ? 'استشارة ذكية بالعربية والإنجليزية' : 'BILINGUAL AI GUIDANCE'}
               </span>
-              <h3
+              <h2
                 className={`text-2xl sm:text-3xl font-black text-white mb-3 leading-tight ${
                   isRtl ? 'font-cairo' : 'font-heading tracking-tight'
                 }`}
@@ -479,7 +479,7 @@ export const HomeSpotlightBannerSection: React.FC<HomeSpotlightBannerSectionProp
                 {isRtl
                   ? 'مستشار حتتي العقاري الذكي لاختيار أنسب وحدة'
                   : 'HETTETY AI Real Estate Advisor at Your Side'}
-              </h3>
+              </h2>
               <p className="text-sm sm:text-base text-slate-200/90 leading-relaxed max-w-lg mb-8">
                 {isRtl
                   ? 'قارن بين الكمبوندات، راجع مواعيد الاستلام والتشطيبات، واطلب ترشيحات متوافقة مع ميزانيتك وهدفك السكني أو الاستثماري.'
@@ -503,20 +503,20 @@ export const HomeSpotlightBannerSection: React.FC<HomeSpotlightBannerSectionProp
           </article>
         </div>
 
-        {/* Compact Legal Document Review Vault Callout */}
+        {/* Compact Legal Document Review Workspace Callout */}
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-6 sm:p-7 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-5 text-start">
           <div className="flex items-start gap-4 max-w-3xl">
             <div className="w-12 h-12 rounded-2xl bg-brand-50 dark:bg-brand-900/50 border border-brand-100 dark:border-brand-800 text-[#1b2c4d] dark:text-accent-400 flex items-center justify-center shrink-0">
               <FileSearch className="w-6 h-6" aria-hidden="true" />
             </div>
             <div>
-              <h3
+              <h2
                 className={`text-base sm:text-lg font-black text-[#1b2c4d] dark:text-white mb-1 ${
                   isRtl ? 'font-cairo' : 'font-heading'
                 }`}
               >
                 {isRtl ? 'مساحة مراجعة المستندات العقارية' : 'Legal Document Review Workspace'}
-              </h3>
+              </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
                 {isRtl
                   ? 'ارفع صور عقودك ومستنداتك لمتابعة حالة مراجعتها من فريقنا بوضوح — مع التذكير بأن التحقق الرسمي من التسجيل يتم لدى الشهر العقاري.'

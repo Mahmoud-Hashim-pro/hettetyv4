@@ -56,7 +56,7 @@ import {
   extractDistrictFacets,
   countActiveFilters,
 } from './core/use-cases/FilterPropertiesUseCase';
-import { seoManager, buildPageSeoMetadata } from './infrastructure/seo/SeoManager';
+import { seoManager, buildPageSeoMetadata, isKnownSeoPage } from './infrastructure/seo/SeoManager';
 
 // Shared Primitives & Pure Formatters (SRP)
 import { BrandButton } from './shared/ui/BrandButton';
@@ -236,14 +236,14 @@ export default function App() {
         return;
       }
 
-      if (page === 'property' && param) {
-        setSelectedPropertyId(param);
+      if (page === 'property') {
+        setSelectedPropertyId(param || null);
         setCurrentPage('property');
-      } else if (page === 'edit-listing' && param) {
-        setEditingPropertyId(param);
+      } else if (page === 'edit-listing') {
+        setEditingPropertyId(param || null);
         setCurrentPage('edit-listing');
-      } else if (page === 'project' && param) {
-        setSelectedProject(decodeURIComponent(param));
+      } else if (page === 'project') {
+        setSelectedProject(param ? decodeURIComponent(param) : null);
         setCurrentPage('project');
       } else if (page === 'admin') {
         setCurrentPage('manage-users');
@@ -671,14 +671,50 @@ export default function App() {
 
   // Dynamic Technical SEO Engine across all routes
   useEffect(() => {
-    const activeProperty = selectedPropertyId ? properties.find((p) => p.id === selectedPropertyId) : undefined;
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const isAdminPath = /^\/admin(?:\/|$)/i.test(pathname);
+    const isUnknownPathname = pathname !== '/' && pathname !== '/index.html';
+    const isKnownRoute = isKnownSeoPage(currentPage);
+
+    const activeProperty =
+      currentPage === 'property' && selectedPropertyId
+        ? publicProperties.find((p) => p.id === selectedPropertyId)
+        : undefined;
+    const projectUnits =
+      currentPage === 'project' && selectedProject
+        ? publicProperties.filter((p) => (p.compound || '') === selectedProject)
+        : [];
+
+    const missingProperty = currentPage === 'property' && !activeProperty;
+    const missingOrEmptyProject =
+      currentPage === 'project' && (!selectedProject || projectUnits.length === 0);
+    const missingEditListing = currentPage === 'edit-listing' && !editingPropertyId;
+    const missing3dProperty = currentPage === '3d' && !selectedPropertyId;
+
+    const forceNoIndex =
+      isAdminPath ||
+      isUnknownPathname ||
+      !isKnownRoute ||
+      missingProperty ||
+      missingOrEmptyProject ||
+      missingEditListing ||
+      missing3dProperty;
+
     const seoMeta = buildPageSeoMetadata(currentPage, {
       isRtl,
       property: activeProperty,
-      projectName: selectedProject || undefined,
+      projectName: currentPage === 'project' ? selectedProject || undefined : undefined,
+      noIndex: forceNoIndex,
     });
     seoManager.apply(seoMeta);
-  }, [currentPage, isRtl, selectedPropertyId, selectedProject, properties]);
+  }, [
+    currentPage,
+    isRtl,
+    selectedPropertyId,
+    selectedProject,
+    editingPropertyId,
+    publicProperties,
+  ]);
 
   if (!isAuthReady) {
     return (
@@ -724,7 +760,7 @@ export default function App() {
 
   return (
     <div
-      className={`min-h-screen w-full max-w-full overflow-x-hidden flex flex-col font-sans ${
+      className={`min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans ${
         isRtl ? 'font-cairo' : ''
       } bg-[#f8fafc] dark:bg-slate-950 transition-colors duration-500`}
       dir={isRtl ? 'rtl' : 'ltr'}
@@ -768,7 +804,7 @@ export default function App() {
             onLogout={handleLogout}
           />
 
-          <main className="flex-1 min-w-0 w-full max-w-full overflow-x-hidden bg-slate-50 dark:bg-slate-950 transition-colors duration-500">
+          <main className="flex-1 min-w-0 w-full max-w-full overflow-x-clip bg-slate-50 dark:bg-slate-950 transition-colors duration-500">
             {currentPage === 'home' && (
               <>
                 <PremiumHero
@@ -1083,21 +1119,32 @@ export default function App() {
             {currentPage === 'verification' && <VerificationPage onCta={() => handleNav('legal')} t={t} isRtl={isRtl} />}
             {currentPage === 'tours' && <Tours3DPage onCta={() => handleNav('3d-experience')} t={t} isRtl={isRtl} />}
 
-            {currentPage === 'project' && selectedProject && (
-              <ProjectPage
-                projectName={selectedProject}
-                units={publicProperties.filter((p) => (p.compound || '') === selectedProject)}
-                onBack={goBack}
-                onOpenProperty={openProperty}
-                onView3D={open3D}
-                onToggleFavorite={toggleFavorite}
-                userFavorites={userFavorites}
-                onToggleCompare={toggleCompare}
-                compareIds={compareIds}
-                t={t}
-                isRtl={isRtl}
-              />
-            )}
+            {currentPage === 'project' &&
+              (selectedProject ? (
+                <ProjectPage
+                  projectName={selectedProject}
+                  units={publicProperties.filter((p) => (p.compound || '') === selectedProject)}
+                  onBack={goBack}
+                  onOpenProperty={openProperty}
+                  onView3D={open3D}
+                  onToggleFavorite={toggleFavorite}
+                  userFavorites={userFavorites}
+                  onToggleCompare={toggleCompare}
+                  compareIds={compareIds}
+                  t={t}
+                  isRtl={isRtl}
+                />
+              ) : (
+                <div className="max-w-3xl mx-auto px-4 py-24 text-center">
+                  <Building2 className="w-16 h-16 text-slate-300 dark:text-slate-700 mx-auto mb-4" aria-hidden="true" />
+                  <p className="text-slate-500 dark:text-slate-400 mb-6">
+                    {isRtl ? 'المشروع غير محدد أو غير متاح.' : 'No project was specified or it is unavailable.'}
+                  </p>
+                  <BrandButton onClick={() => handleNav('listings')}>
+                    {isRtl ? 'تصفح العقارات' : 'Browse Listings'}
+                  </BrandButton>
+                </div>
+              ))}
 
             {currentPage === 'yalla-sahel' && (
               <SahelPage
@@ -1119,21 +1166,41 @@ export default function App() {
               />
             )}
 
-            {currentPage === '3d' && selectedPropertyId && (
-              <Viewer3D
-                property={properties.find((p) => p.id === selectedPropertyId)}
-                onClose={() => {
-                  setSelectedPropertyId(null);
-                  handleNav('listings');
-                }}
-                t={t}
-                isRtl={isRtl}
-              />
-            )}
+            {currentPage === '3d' &&
+              (selectedPropertyId ? (
+                <Viewer3D
+                  property={properties.find((p) => p.id === selectedPropertyId)}
+                  onClose={() => {
+                    setSelectedPropertyId(null);
+                    handleNav('listings');
+                  }}
+                  t={t}
+                  isRtl={isRtl}
+                />
+              ) : (
+                <div className="max-w-3xl mx-auto px-4 py-24 text-center">
+                  <Building2 className="w-16 h-16 text-slate-300 dark:text-slate-700 mx-auto mb-4" aria-hidden="true" />
+                  <p className="text-slate-500 dark:text-slate-400 mb-6">
+                    {isRtl ? 'اختر وحدة لعرض الجولة ثلاثية الأبعاد.' : 'Select a property to open its 3D tour.'}
+                  </p>
+                  <BrandButton onClick={() => handleNav('3d-experience')}>
+                    {isRtl ? 'استكشاف جولات 3D' : 'Explore 3D Tours'}
+                  </BrandButton>
+                </div>
+              ))}
 
             {currentPage === 'property' &&
-              selectedPropertyId &&
-              (() => {
+              (!selectedPropertyId ? (
+                <div className="max-w-3xl mx-auto px-4 py-24 text-center">
+                  <Building2 className="w-16 h-16 text-slate-300 dark:text-slate-700 mx-auto mb-4" aria-hidden="true" />
+                  <p className="text-slate-500 dark:text-slate-400 mb-6">
+                    {isRtl ? 'العقار غير موجود أو تم حذفه.' : 'This property was not found or has been removed.'}
+                  </p>
+                  <BrandButton onClick={() => handleNav('listings')}>
+                    {isRtl ? 'تصفح العقارات' : 'Browse Listings'}
+                  </BrandButton>
+                </div>
+              ) : (() => {
                 const prop = properties.find((p) => p.id === selectedPropertyId);
                 if (!prop) {
                   return (
@@ -1172,7 +1239,7 @@ export default function App() {
                     isRtl={isRtl}
                   />
                 );
-              })()}
+              })())}
 
             {currentPage === '3d-experience' && (
               <Experience3DPage
@@ -1276,8 +1343,16 @@ export default function App() {
             )}
 
             {currentPage === 'edit-listing' &&
-              editingPropertyId &&
-              (() => {
+              (!editingPropertyId ? (
+                <div className="max-w-lg mx-auto px-4 py-24 text-center animate-fade-in">
+                  <p className="text-slate-500 dark:text-slate-400 mb-6">
+                    {isRtl ? 'لم يتم تحديد إعلان لتعديله.' : 'No listing was selected to edit.'}
+                  </p>
+                  <BrandButton onClick={() => handleNav('profile')}>
+                    {isRtl ? 'رجوع لإعلاناتي' : 'Back to my listings'}
+                  </BrandButton>
+                </div>
+              ) : (() => {
                 const prop = properties.find((pr) => pr.id === editingPropertyId);
                 if (loadingProps) {
                   return (
@@ -1328,7 +1403,7 @@ export default function App() {
                     isRtl={isRtl}
                   />
                 );
-              })()}
+              })())}
 
             {currentPage === 'add-listing' && auth.currentUser && (
               <AddListingPage
@@ -1421,6 +1496,21 @@ export default function App() {
 
             {currentPage === 'contact' && (
               <ContactPage t={t} isRtl={isRtl} onOpenAdvisor={() => handleNav('ai-chat')} />
+            )}
+
+            {!isKnownSeoPage(currentPage) && (
+              <div className="max-w-3xl mx-auto px-4 py-24 text-center">
+                <Building2 className="w-16 h-16 text-slate-300 dark:text-slate-700 mx-auto mb-4" aria-hidden="true" />
+                <h1 className="text-2xl font-heading font-black text-slate-900 dark:text-white mb-2">
+                  {isRtl ? 'الصفحة غير موجودة' : 'Page not found'}
+                </h1>
+                <p className="text-slate-500 dark:text-slate-400 mb-6">
+                  {isRtl ? 'الرابط المطلوب غير متاح.' : 'The requested route could not be found.'}
+                </p>
+                <BrandButton onClick={() => handleNav('home')}>
+                  {isRtl ? 'العودة للرئيسية' : 'Back to Home'}
+                </BrandButton>
+              </div>
             )}
           </main>
 

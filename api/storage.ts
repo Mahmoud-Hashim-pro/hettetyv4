@@ -18,10 +18,28 @@ import {
   sanitizeStorageKey,
   uploadBufferToNeonStorage,
 } from './_lib/storage.js';
-import { ensureNeonSchema, getNeonSql, isNeonConfigured } from './_lib/neon.js';
-import { getJsonBody, getQueryParams, verifyAuthHeaderAsync } from './_lib/auth.js';
+import { devMemoryStore, ensureNeonSchema, getNeonSql, isNeonConfigured } from './_lib/neon.js';
+import { getQueryParams, verifyAuthHeaderAsync, type VerifiedAuthUser } from './_lib/auth.js';
+import { parseJsonBodyStrict, SAFE_ID_REGEX } from './_lib/validation.js';
+import { mockPropertiesStore } from './_lib/reconstructionAuth.js';
 
 const MAX_INLINE_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB serverless direct proxy cap (use presign-upload for larger 3D/video files)
+
+const PUBLIC_LISTING_MEDIA_EXTS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.heic',
+  '.avif',
+  '.gif',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.spz',
+  '.glb',
+  '.gltf',
+]);
 
 function inferAssetType(mimeType: string, key: string): string {
   const lowerKey = key.toLowerCase();
@@ -34,10 +52,150 @@ function inferAssetType(mimeType: string, key: string): string {
   return 'image';
 }
 
+function normalizeAndValidateStorageKey(rawPath: string): string {
+  if (!rawPath || typeof rawPath !== 'string') {
+    throw new Error('INVALID_REQUEST: Storage path is required.');
+  }
+  if (rawPath.includes('..') || rawPath.includes('\\')) {
+    throw new Error('PATH_TRAVERSAL_DETECTED: Invalid storage path.');
+  }
+  return sanitizeStorageKey(rawPath);
+}
+
 function isPublicListingMediaKey(key: string): boolean {
   const normalized = key.replace(/^\/+/, '').toLowerCase();
   if (!normalized.startsWith('properties/')) return false;
-  return !/\/(legal|private|confidential|contracts|deeds|3d\/raw)\//.test(normalized);
+  if (/\/(legal|private|confidential|contracts|deeds|documents|vault|3d\/raw)\//.test(normalized)) {
+    return false;
+  }
+  const fileName = normalized.split('/').pop() || '';
+  if (fileName.startsWith('ai-')) return false;
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx === -1) return false;
+  const ext = fileName.slice(dotIdx);
+  return PUBLIC_LISTING_MEDIA_EXTS.has(ext);
+}
+
+async function isPropertyPubliclyVisibleForKey(key: string): Promise<{ visible: boolean; ownerUid?: string }> {
+  if (!isNeonConfigured()) {
+    const parts = key.split('/').filter(Boolean);
+    if (parts[0] === 'properties' && parts[1]) {
+      const mockProp = mockPropertiesStore.get(parts[1]) ?? devMemoryStore.properties.get(parts[1]);
+      if (mockProp && (mockProp.listingState === 'Removed' || mockProp.listingState === 'Draft')) {
+        return { visible: false, ownerUid: mockProp.authorUid };
+      }
+    }
+    return { visible: true };
+  }
+
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const assetRows = (await sql`
+    SELECT ma.owner_uid, p.listing_state, p.author_uid
+    FROM media_assets ma
+    LEFT JOIN properties p ON p.id = ma.property_id
+    WHERE ma.storage_key = ${key}
+    LIMIT 1
+  `) as Record<string, any>[];
+
+  if (assetRows[0]?.listing_state === 'Removed' || assetRows[0]?.listing_state === 'Draft') {
+    return {
+      visible: false,
+      ownerUid: assetRows[0].author_uid || assetRows[0].owner_uid,
+    };
+  }
+
+  const parts = key.split('/').filter(Boolean);
+  if (parts[0] === 'properties' && parts[1]) {
+    const propRows = (await sql`
+      SELECT listing_state, author_uid FROM properties WHERE id = ${parts[1]} LIMIT 1
+    `) as Record<string, any>[];
+    if (propRows[0]?.listing_state === 'Removed' || propRows[0]?.listing_state === 'Draft') {
+      return { visible: false, ownerUid: propRows[0].author_uid };
+    }
+  }
+
+  return { visible: true };
+}
+
+async function isPropertyOwnedByActor(
+  propertyId: string,
+  auth: VerifiedAuthUser
+): Promise<{ exists: boolean; owned: boolean }> {
+  if (auth.isAdmin) {
+    return { exists: true, owned: true };
+  }
+  const mockProp = mockPropertiesStore.get(propertyId) ?? devMemoryStore.properties.get(propertyId);
+  if (mockProp) {
+    return { exists: true, owned: mockProp.authorUid === auth.uid };
+  }
+  if (!isNeonConfigured()) {
+    return { exists: false, owned: false };
+  }
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const rows = (await sql`
+    SELECT author_uid, raw_payload FROM properties WHERE id = ${propertyId} LIMIT 1
+  `) as Record<string, any>[];
+  if (!rows[0]) {
+    return { exists: false, owned: false };
+  }
+  const owner = rows[0].author_uid || rows[0].raw_payload?.authorId;
+  return { exists: true, owned: owner === auth.uid };
+}
+
+async function isStorageKeyAuthorized(
+  key: string,
+  auth: VerifiedAuthUser,
+  mode: 'read' | 'write' | 'delete'
+): Promise<boolean> {
+  if (auth.isAdmin) return true;
+  const parts = key.split('/').filter(Boolean);
+  if (parts.length < 2) return false;
+
+  const [prefix, scopeId] = parts;
+  if (prefix === 'user_documents' || prefix === 'uploads') {
+    return scopeId === auth.uid;
+  }
+
+  if (prefix === 'properties') {
+    if (scopeId === auth.uid) {
+      return true;
+    }
+    const ownership = await isPropertyOwnedByActor(scopeId, auth);
+    if (ownership.exists) {
+      if (ownership.owned) return true;
+      if (mode === 'read' && isPublicListingMediaKey(key)) {
+        const vis = await isPropertyPubliclyVisibleForKey(key);
+        return vis.visible;
+      }
+      return false;
+    }
+    // Check if the caller owns the indexed media_assets record (e.g. client-generated draft property folder)
+    if (isNeonConfigured()) {
+      await ensureNeonSchema();
+      const sql = getNeonSql();
+      const rows = (await sql`
+        SELECT owner_uid, property_id FROM media_assets WHERE storage_key = ${key} LIMIT 1
+      `) as Record<string, any>[];
+      if (rows[0]) {
+        if (rows[0].owner_uid === auth.uid && !rows[0].property_id) {
+          return true;
+        }
+        if (rows[0].property_id) {
+          const propOwn = await isPropertyOwnedByActor(String(rows[0].property_id), auth);
+          return propOwn.owned;
+        }
+      }
+    }
+    if (mode === 'read' && isPublicListingMediaKey(key)) {
+      const vis = await isPropertyPubliclyVisibleForKey(key);
+      return vis.visible;
+    }
+    return false;
+  }
+
+  return false;
 }
 
 function stablePublicAssetUrl(key: string): string {
@@ -76,10 +234,17 @@ async function recordMediaAssetMetadata(params: {
         ${params.sha256 || null},
         ${JSON.stringify({ bucket: getNeonStorageBucket() })}::jsonb
       )
-      ON CONFLICT (id) DO UPDATE SET
+      ON CONFLICT (storage_key) DO UPDATE SET
+        property_id = COALESCE(EXCLUDED.property_id, media_assets.property_id),
+        owner_uid = EXCLUDED.owner_uid,
+        asset_type = EXCLUDED.asset_type,
         public_url = EXCLUDED.public_url,
-        size_bytes = EXCLUDED.size_bytes,
-        mime_type = EXCLUDED.mime_type
+        mime_type = EXCLUDED.mime_type,
+        size_bytes = CASE
+          WHEN EXCLUDED.size_bytes > 0 THEN EXCLUDED.size_bytes
+          ELSE media_assets.size_bytes
+        END,
+        sha256 = COALESCE(EXCLUDED.sha256, media_assets.sha256)
     `;
   } catch (err) {
     // Non-fatal if property_id FK hasn't been committed yet
@@ -95,7 +260,11 @@ export default async function handler(req: any, res: any) {
   }
 
   const query = getQueryParams(req);
-  const body = getJsonBody(req);
+  const parsedBody = parseJsonBodyStrict(req);
+  if (!parsedBody.ok) {
+    return res.status(400).json({ error: parsedBody.error });
+  }
+  const body = parsedBody.data;
   const action = String(query.action || body.action || 'health').trim();
 
   // Public health check (safe, no secrets leaked)
@@ -115,16 +284,23 @@ export default async function handler(req: any, res: any) {
       return res.status(400).json({ error: 'INVALID_REQUEST: path is required.' });
     }
     try {
-      const key = sanitizeStorageKey(rawPath);
-      if (!isPublicListingMediaKey(key)) {
+      const key = normalizeAndValidateStorageKey(rawPath);
+      let isPublic = isPublicListingMediaKey(key);
+      if (isPublic) {
+        const vis = await isPropertyPubliclyVisibleForKey(key);
+        if (!vis.visible) {
+          isPublic = false;
+        }
+      }
+      if (!isPublic) {
         const auth = await verifyAuthHeaderAsync(req);
-        if (!auth || (!auth.isAdmin && !key.includes(auth.uid))) {
-          return res.status(403).json({ error: 'FORBIDDEN: Private assets require signed access.' });
+        if (!auth || !(await isStorageKeyAuthorized(key, auth, 'read'))) {
+          return res.status(403).json({ error: 'FORBIDDEN: Private assets require authorized access.' });
         }
       }
       const signed = await createPresignedDownloadUrl(key, 3600);
       res.setHeader?.('Location', signed.url);
-      res.setHeader?.('Cache-Control', isPublicListingMediaKey(key) ? 'public, max-age=1800' : 'private, no-store');
+      res.setHeader?.('Cache-Control', isPublic ? 'public, max-age=1800' : 'private, no-store');
       return res.status(302).end();
     } catch (err: any) {
       return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
@@ -153,11 +329,31 @@ export default async function handler(req: any, res: any) {
       if (!ALLOWED_UPLOAD_MIMES.has(contentType)) {
         return res.status(400).json({ error: `UNSUPPORTED_MIME_TYPE: "${contentType}" is not allowed.` });
       }
+      const propertyId = typeof body.propertyId === 'string' && body.propertyId.trim() ? body.propertyId.trim() : null;
+      if (propertyId) {
+        if (!SAFE_ID_REGEX.test(propertyId)) {
+          return res.status(400).json({ error: 'INVALID_REQUEST: propertyId contains invalid characters.' });
+        }
+        const propCheck = await isPropertyOwnedByActor(propertyId, auth);
+        if (propCheck.exists && !propCheck.owned) {
+          return res.status(403).json({ error: 'FORBIDDEN: You do not own this property.' });
+        }
+      }
+
       const rawPath =
         typeof body.path === 'string' && body.path.trim()
           ? body.path.trim()
           : `uploads/${auth.uid}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${String(body.fileName || 'file.bin')}`;
-      const key = sanitizeStorageKey(rawPath);
+      let key: string;
+      try {
+        key = normalizeAndValidateStorageKey(rawPath);
+      } catch (err: any) {
+        return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
+      }
+
+      if (!(await isStorageKeyAuthorized(key, auth, 'write'))) {
+        return res.status(403).json({ error: 'FORBIDDEN: Unauthorized storage upload prefix.' });
+      }
       const sizeBytes = Number(body.sizeBytes || 0);
 
       const presigned = await createPresignedUploadUrl(key, contentType, 900);
@@ -166,7 +362,7 @@ export default async function handler(req: any, res: any) {
 
       await recordMediaAssetMetadata({
         id: `media_${crypto.randomBytes(8).toString('hex')}`,
-        propertyId: typeof body.propertyId === 'string' ? body.propertyId : null,
+        propertyId,
         ownerUid: auth.uid,
         assetType: inferAssetType(contentType, key),
         storageKey: key,
@@ -191,7 +387,15 @@ export default async function handler(req: any, res: any) {
       if (!rawPath) {
         return res.status(400).json({ error: 'INVALID_REQUEST: path is required.' });
       }
-      const key = sanitizeStorageKey(rawPath);
+      let key: string;
+      try {
+        key = normalizeAndValidateStorageKey(rawPath);
+      } catch (err: any) {
+        return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
+      }
+      if (!(await isStorageKeyAuthorized(key, auth, 'read'))) {
+        return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to access this file.' });
+      }
       const result = await createPresignedDownloadUrl(key, 3600);
       return res.status(200).json({
         success: true,
@@ -215,6 +419,27 @@ export default async function handler(req: any, res: any) {
         return res.status(400).json({ error: `UNSUPPORTED_MIME_TYPE: "${contentType}" is not allowed.` });
       }
 
+      const propertyId = typeof body.propertyId === 'string' && body.propertyId.trim() ? body.propertyId.trim() : null;
+      if (propertyId) {
+        if (!SAFE_ID_REGEX.test(propertyId)) {
+          return res.status(400).json({ error: 'INVALID_REQUEST: propertyId contains invalid characters.' });
+        }
+        const propCheck = await isPropertyOwnedByActor(propertyId, auth);
+        if (propCheck.exists && !propCheck.owned) {
+          return res.status(403).json({ error: 'FORBIDDEN: You do not own this property.' });
+        }
+      }
+
+      let key: string;
+      try {
+        key = normalizeAndValidateStorageKey(rawPath);
+      } catch (err: any) {
+        return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
+      }
+      if (!(await isStorageKeyAuthorized(key, auth, 'write'))) {
+        return res.status(403).json({ error: 'FORBIDDEN: Unauthorized storage upload prefix.' });
+      }
+
       const stripped = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
       const buffer = Buffer.from(stripped, 'base64');
       if (buffer.byteLength > MAX_INLINE_UPLOAD_BYTES) {
@@ -223,14 +448,13 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      const key = sanitizeStorageKey(rawPath);
       const uploaded = await uploadBufferToNeonStorage(key, buffer, contentType);
       const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
       const publicUrl = isPublicListingMediaKey(key) ? stablePublicAssetUrl(key) : uploaded.url;
 
       await recordMediaAssetMetadata({
         id: `media_${crypto.randomBytes(8).toString('hex')}`,
-        propertyId: typeof body.propertyId === 'string' ? body.propertyId : null,
+        propertyId,
         ownerUid: auth.uid,
         assetType: inferAssetType(contentType, key),
         storageKey: uploaded.key,
@@ -256,18 +480,21 @@ export default async function handler(req: any, res: any) {
       if (!rawPath) {
         return res.status(400).json({ error: 'INVALID_REQUEST: path is required.' });
       }
-      const key = sanitizeStorageKey(rawPath);
-      if (!auth.isAdmin && !key.includes(auth.uid)) {
+      let key: string;
+      try {
+        key = normalizeAndValidateStorageKey(rawPath);
+      } catch (err: any) {
+        return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
+      }
+      if (!(await isStorageKeyAuthorized(key, auth, 'delete'))) {
         return res.status(403).json({ error: 'FORBIDDEN: You can only delete your own storage objects.' });
       }
 
       await deleteFromNeonStorage(key);
       if (isNeonConfigured()) {
-        try {
-          await ensureNeonSchema();
-          const sql = getNeonSql();
-          await sql`DELETE FROM media_assets WHERE storage_key = ${key}`;
-        } catch {}
+        await ensureNeonSchema();
+        const sql = getNeonSql();
+        await sql`DELETE FROM media_assets WHERE storage_key = ${key}`;
       }
 
       return res.status(200).json({ success: true, deleted: true, storagePath: key });

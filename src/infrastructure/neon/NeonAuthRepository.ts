@@ -9,7 +9,11 @@
 
 import type { AdminRole, UserAccountRecord } from '../../core/domain/entities';
 import type { IUserRepository } from '../../core/domain/repositories';
-import { SUPER_ADMIN_EMAILS } from '../../constants';
+import {
+  VALID_ADMIN_ROLES,
+  isSuperAdminEmail,
+  resolveEffectiveRole,
+} from '../../core/domain/rbac';
 import {
   neonClient,
   generateDocumentId,
@@ -19,19 +23,10 @@ import {
   type NeonAuthListener,
 } from './NeonClient';
 
+export { isSuperAdminEmail, resolveEffectiveRole };
+
 const USERS_COLLECTION = 'users';
 const LOCAL_AUTH_CREDS_KEY = 'hettety_neon_local_auth_creds';
-
-const VALID_ADMIN_ROLES: ReadonlySet<AdminRole> = new Set<AdminRole>([
-  'super_admin',
-  'admin',
-  'operations',
-  'broker',
-  'technician',
-  'seller',
-  'buyer',
-  'user',
-]);
 
 const VALID_KYC_STATUSES: ReadonlySet<NonNullable<UserAccountRecord['kycStatus']>> = new Set([
   'unverified',
@@ -67,22 +62,6 @@ interface LocalCredentialEntry {
 }
 
 const memoryCreds = new Map<string, LocalCredentialEntry>();
-
-export function isSuperAdminEmail(email: string | null | undefined): boolean {
-  if (!email) return false;
-  const normalized = email.trim().toLowerCase();
-  return SUPER_ADMIN_EMAILS.some((adminEmail) => adminEmail.toLowerCase() === normalized);
-}
-
-export function resolveEffectiveRole(email: string, storedRole?: string): AdminRole {
-  if (isSuperAdminEmail(email)) {
-    return 'super_admin';
-  }
-  if (storedRole && VALID_ADMIN_ROLES.has(storedRole as AdminRole)) {
-    return storedRole as AdminRole;
-  }
-  return 'user';
-}
 
 function normalizeEmail(email: string): string {
   return String(email || '').trim().toLowerCase();
@@ -276,7 +255,7 @@ export class NeonAuthRepository implements IUserRepository {
 
   async register(email: string, password: string, name?: string): Promise<NeonAuthResult> {
     const cleanEmail = validateEmail(email);
-    const cleanPassword = validatePassword(password, 6);
+    const cleanPassword = validatePassword(password, 8);
     const displayName = String(name || '').trim() || cleanEmail.split('@')[0];
 
     try {

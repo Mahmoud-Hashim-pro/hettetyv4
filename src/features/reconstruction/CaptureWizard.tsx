@@ -152,42 +152,35 @@ export const CaptureWizard: React.FC<CaptureWizardProps> = ({
       return;
     }
 
-    const finalTour: ThreeDTour = {
-      status: 'ready',
-      source: 'hettety_capture',
-      provider: 'hettety',
-      representation: {
-        gaussianSplat: splatUrl ? {
-          format: 'spz',
-          url: splatUrl,
-          sizeBytes: (job as any).spzSizeBytes || 0,
-          splatCount: (job as any).splatCount || 0,
-          isCalibratedMetric: Boolean((job as any).isCalibratedMetric),
-        } : undefined,
-        mesh: meshUrl ? {
-          format: 'glb',
-          url: meshUrl,
-          sizeBytes: (job as any).meshSizeBytes || 0,
-          isCalibratedMetric: Boolean((job as any).isCalibratedMetric),
-        } : undefined,
-      },
-      assetUrl: splatUrl || meshUrl,
-      format: splatUrl ? 'spz' : 'glb',
-      isCalibratedMetric: Boolean((job as any).isCalibratedMetric),
-      rooms: (job as any).rooms || [],
-      qualityReport: (job as any).qualityReport || undefined,
-      preflightCaptureValidation: validation ? {
-        coverageScore: validation.coverageScore,
-        overlapScore: validation.overlapScore,
-        blurScore: validation.blurScore,
-        valid: validation.valid,
-        imageCount: validation.imageCount,
-      } : undefined,
-      pipelineVersion: '2.0.0',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      processingJobId: job.id,
-    };
+    const isCalibratedMetric = Boolean((job as any).isCalibratedMetric);
+    const primaryUrl = splatUrl || meshUrl;
+    const primaryFormat = splatUrl ? 'spz' : 'glb';
+    const finalTour: ThreeDTour = buildDefaultThreeDTour(
+      primaryUrl,
+      primaryFormat,
+      (job as any).rooms || [],
+      (job as any).qualityReport || undefined,
+      isCalibratedMetric,
+      undefined,
+      {
+        meshUrl: splatUrl ? meshUrl : undefined,
+        splatSizeBytes: (job as any).spzSizeBytes || 0,
+        splatCount: (job as any).splatCount || 0,
+        meshSizeBytes: (job as any).meshSizeBytes || 0,
+        pipelineVersion: '2.0.0',
+        processingJobId: job.id,
+        omitDefaultLods: true,
+        preflightCaptureValidation: validation
+          ? {
+              coverageScore: validation.coverageScore,
+              overlapScore: validation.overlapScore,
+              blurScore: validation.blurScore,
+              valid: validation.valid,
+              imageCount: validation.imageCount,
+            }
+          : undefined,
+      }
+    );
 
     setProcessing(false);
     onTourGenerated(finalTour);
@@ -196,8 +189,9 @@ export const CaptureWizard: React.FC<CaptureWizardProps> = ({
   const handleStartReconstruction = async () => {
     if (method === 'external') {
       if (!externalUrl.trim()) return;
-      const tour = buildDefaultThreeDTour(externalUrl, 'spz');
-      tour.source = 'matterport';
+      const tour = buildDefaultThreeDTour(externalUrl, 'spz', [], undefined, false, undefined, {
+        source: 'matterport',
+      });
       onTourGenerated(tour);
       return;
     }

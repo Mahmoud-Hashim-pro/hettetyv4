@@ -17,7 +17,6 @@
 import crypto from 'crypto';
 import type {
   AdminOverviewMetrics,
-  AdminRole,
   AdminSnapshotData,
   AuditLogEntry,
   ResetPropertiesResult,
@@ -33,14 +32,12 @@ import {
   writeAuditLog,
   getInMemoryAuditLogs,
   devMemoryStore,
-  DEFAULT_SYSTEM_SETTINGS,
 } from './_lib/neon.js';
 import {
   verifyAuthHeaderAsync,
   isValidRole,
   isSuperAdminEmail,
   getQueryParams,
-  getJsonBody,
 } from './_lib/auth.js';
 import { getActiveRateLimiterBackend } from './_lib/rateLimiter.js';
 import { buildAdvisorHealthStatus } from './ai.js';
@@ -54,22 +51,46 @@ import {
   mapReportRowToDomain,
   mapContactRowToDomain,
   mapAlertRowToDomain,
-} from './db.js';
+  mapAuditRow,
+} from './_lib/mappers.js';
+import { readSystemSettings } from './_lib/systemSettingsRepo.js';
+import {
+  isNeonStorageConfigured,
+  getNeonStorageBucket,
+  probeNeonStorageHealth,
+  collectPropertyStorageKeys,
+  deleteStorageKeysBestEffort,
+} from './_lib/storage.js';
+import { parseJsonBodyStrict } from './_lib/validation.js';
 
-function mapAuditRow(row: Record<string, any>): AuditLogEntry {
-  return {
-    id: String(row.id),
-    actorId: String(row.actor_id || ''),
-    actorEmail: String(row.actor_email || ''),
-    actorRole: (row.actor_role || 'admin') as AdminRole,
-    action: String(row.action || ''),
-    resourceType: (row.resource_type || 'system') as AuditLogEntry['resourceType'],
-    resourceId: String(row.resource_id || ''),
-    summary: String(row.summary || ''),
-    beforeState: row.before_state ?? null,
-    afterState: row.after_state ?? null,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-  };
+const VALID_TRANSACTION_STATUSES = new Set([
+  'offer_submitted',
+  'counter_offered',
+  'offer_accepted',
+  'deposit_pending',
+  'deposit_escrowed',
+  'contract_drafting',
+  'closing_scheduled',
+  'completed',
+  'cancelled',
+  'refunded',
+]);
+
+const VALID_DEPOSIT_STATUSES = new Set([
+  'unpaid',
+  'payment_pending',
+  'held_in_escrow',
+  'released_to_seller',
+  'refunded_to_buyer',
+]);
+
+function resolveTargetUserIds(body: Record<string, any>): string[] {
+  const rawList = Array.isArray(body.accountIds) && body.accountIds.length > 0
+    ? body.accountIds
+    : Array.isArray(body.userIds) && body.userIds.length > 0
+      ? body.userIds
+      : [body.userId || body.id];
+  return Array.from(new Set(rawList.map((x: any) => String(x || '').trim()).filter(Boolean)));
 }
 
 async function createOwnerNotification(userId: string | undefined, title: string, message: string): Promise<void> {
@@ -90,25 +111,6 @@ async function createOwnerNotification(userId: string | undefined, title: string
   } else {
     devMemoryStore.notifications.set(id, { id, userId, title, message, read: false, date });
   }
-}
-
-async function readSystemSettings(): Promise<SystemSettings> {
-  if (isNeonConfigured()) {
-    await ensureNeonSchema();
-    const sql = getNeonSql();
-    const rows = (await sql`
-      SELECT value, updated_by, updated_at FROM system_settings WHERE setting_key = 'platform_config' LIMIT 1
-    `) as Record<string, any>[];
-    if (rows[0]?.value && typeof rows[0].value === 'object') {
-      return {
-        ...DEFAULT_SYSTEM_SETTINGS,
-        ...rows[0].value,
-        updatedBy: rows[0].updated_by || rows[0].value.updatedBy,
-        updatedAt: rows[0].updated_at ? new Date(rows[0].updated_at).toISOString() : rows[0].value.updatedAt,
-      };
-    }
-  }
-  return { ...DEFAULT_SYSTEM_SETTINGS, ...devMemoryStore.settings };
 }
 
 async function listReconstructionJobs(): Promise<any[]> {
@@ -149,19 +151,16 @@ async function listReconstructionJobs(): Promise<any[]> {
 }
 
 async function computeServicesHealth(): Promise<ServiceHealthItem[]> {
-  const [neonProbe, advisorHealth] = await Promise.all([
+  const [neonProbe, storageProbe, advisorHealth] = await Promise.all([
     probeNeonHealth(),
+    probeNeonStorageHealth(),
     Promise.resolve(buildAdvisorHealthStatus()),
   ]);
   const cpMetrics = getControlPlaneMetrics();
   const rlBackend = getActiveRateLimiterBackend();
 
-  const hasNeonS3 = Boolean(
-    process.env.AWS_ACCESS_KEY_ID &&
-      process.env.AWS_SECRET_ACCESS_KEY &&
-      (process.env.AWS_ENDPOINT_URL_S3 || process.env.NEON_STORAGE_ENDPOINT || process.env.AWS_REGION)
-  );
-  const neonBucket = process.env.NEON_STORAGE_BUCKET || 'assets';
+  const hasNeonS3 = isNeonStorageConfigured();
+  const neonBucket = getNeonStorageBucket();
   const hasR2 = Boolean(process.env.R2_BUCKET && process.env.R2_ACCESS_KEY_ID);
   const hasGcs = Boolean(process.env.GCS_BUCKET_NAME || process.env.STORAGE_BUCKET);
   const hasBlob = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
@@ -199,14 +198,29 @@ async function computeServicesHealth(): Promise<ServiceHealthItem[]> {
       id: 'object_storage',
       name: 'Hybrid 3D & Media Storage',
       nameAr: 'تخزين الوسائط والملفات ثلاثية الأبعاد',
-      status: storageConfigured ? 'configured' : 'standby',
+      status: storageProbe.configured
+        ? storageProbe.healthy
+          ? 'healthy'
+          : 'degraded'
+        : storageConfigured
+          ? 'configured'
+          : 'standby',
+      latencyMs: storageProbe.latencyMs || undefined,
       provider: storageProvider,
-      details: storageConfigured
-        ? `${storageProvider} bucket configured for high-res media & 3D assets`
-        : 'Set AWS_ENDPOINT_URL_S3, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY from Neon Console -> Storage -> .env',
-      detailsAr: storageConfigured
-        ? `تم إعداد ${storageProvider} لتخزين الصور والنماذج ثلاثية الأبعاد`
-        : 'أضف مفاتيح Neon Storage (.env) لتفعيل رفع الصور وملفات 3D مباشرة',
+      details: storageProbe.configured
+        ? storageProbe.healthy
+          ? `${storageProvider} healthy (${storageProbe.latencyMs || 0}ms S3 probe)`
+          : `${storageProvider} error: ${storageProbe.error || 'S3 bucket probe failed'}`
+        : storageConfigured
+          ? `${storageProvider} bucket configured for high-res media & 3D assets`
+          : 'Set AWS_ENDPOINT_URL_S3, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY from Neon Console -> Storage -> .env',
+      detailsAr: storageProbe.configured
+        ? storageProbe.healthy
+          ? `${storageProvider} متصل (${storageProbe.latencyMs || 0} مللي ثانية)`
+          : `تعذر فحص سلة التخزين ${storageProvider}`
+        : storageConfigured
+          ? `تم إعداد ${storageProvider} لتخزين الصور والنماذج ثلاثية الأبعاد`
+          : 'أضف مفاتيح Neon Storage (.env) لتفعيل رفع الصور وملفات 3D مباشرة',
     },
     {
       id: 'ai_advisor',
@@ -337,7 +351,7 @@ async function loadFullAdminSnapshot(): Promise<AdminSnapshotData> {
     pendingDocuments: reviewDocs.filter(
       (d) => !d.reviewStatus || d.reviewStatus === 'Uploaded' || d.reviewStatus === 'InReview'
     ).length,
-    openReports: reports.length,
+    openReports: reports.filter((r) => String(r.status || 'open').toLowerCase() !== 'resolved').length,
     activeReconstructionJobs: reconstructionJobs.filter(
       (j) => !['READY', 'FAILED', 'CANCELLED'].includes(String(j.status || ''))
     ).length,
@@ -383,7 +397,11 @@ export default async function handler(req: any, res: any) {
   }
 
   const query = getQueryParams(req);
-  const body = getJsonBody(req);
+  const parsedBody = parseJsonBodyStrict(req);
+  if (!parsedBody.ok) {
+    return res.status(400).json({ error: parsedBody.error });
+  }
+  const body = parsedBody.data;
   const action = String(query.action || body.action || 'overview').trim();
 
   try {
@@ -434,40 +452,50 @@ export default async function handler(req: any, res: any) {
     }
 
     if (action === 'update-user-role') {
-      const userId = String(body.userId || body.id || '').trim();
+      const targetIds = resolveTargetUserIds(body);
       const nextRole = body.role;
-      if (!userId || !isValidRole(nextRole)) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: Valid userId and role are required.' });
+      if (targetIds.length === 0 || !isValidRole(nextRole)) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Valid userId/accountIds and role are required.' });
       }
       if (nextRole === 'super_admin' && !auth.isSuperAdmin) {
         return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can assign super_admin role.' });
       }
 
-      let target: Record<string, any> | null = null;
-      if (isNeonConfigured()) {
-        await ensureNeonSchema();
-        const sql = getNeonSql();
-        const rows = (await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`) as Record<string, any>[];
-        target = rows[0] || null;
-      } else {
-        target = devMemoryStore.users.get(userId) || null;
+      const targets: Array<Record<string, any>> = [];
+      for (const uid of targetIds) {
+        let target: Record<string, any> | null = null;
+        if (isNeonConfigured()) {
+          await ensureNeonSchema();
+          const sql = getNeonSql();
+          const rows = (await sql`SELECT * FROM users WHERE id = ${uid} LIMIT 1`) as Record<string, any>[];
+          target = rows[0] || null;
+        } else {
+          target = devMemoryStore.users.get(uid) || null;
+        }
+        if (!target) {
+          if (targetIds.length === 1) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+          continue;
+        }
+        if (isSuperAdminEmail(target.email) && nextRole !== 'super_admin') {
+          return res.status(403).json({ error: 'FORBIDDEN: Platform owner super_admin role cannot be revoked.' });
+        }
+        if (target.role === 'super_admin' && !auth.isSuperAdmin) {
+          return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can modify another super_admin.' });
+        }
+        targets.push(target);
       }
+      if (targets.length === 0) return res.status(404).json({ error: 'USER_NOT_FOUND' });
 
-      if (!target) return res.status(404).json({ error: 'USER_NOT_FOUND' });
-      if (isSuperAdminEmail(target.email) && nextRole !== 'super_admin') {
-        return res.status(403).json({ error: 'FORBIDDEN: Platform owner super_admin role cannot be revoked.' });
-      }
-      if (target.role === 'super_admin' && !auth.isSuperAdmin) {
-        return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can modify another super_admin.' });
-      }
-
-      const prevRole = target.role;
-      if (isNeonConfigured()) {
-        const sql = getNeonSql();
-        await sql`UPDATE users SET role = ${nextRole} WHERE id = ${userId}`;
-      } else {
-        target.role = nextRole;
-        devMemoryStore.users.set(userId, target);
+      const prevRole = targets[0].role;
+      for (const target of targets) {
+        const uid = String(target.id);
+        if (isNeonConfigured()) {
+          const sql = getNeonSql();
+          await sql`UPDATE users SET role = ${nextRole} WHERE id = ${uid}`;
+        } else {
+          target.role = nextRole;
+          devMemoryStore.users.set(uid, target);
+        }
       }
 
       await writeAuditLog({
@@ -476,53 +504,64 @@ export default async function handler(req: any, res: any) {
         actorRole: auth.role,
         action: 'UPDATE_USER_ROLE',
         resourceType: 'user',
-        resourceId: userId,
-        summary: `Changed role for ${target.email} from ${prevRole} to ${nextRole}.`,
+        resourceId: targetIds.join(','),
+        summary: `Changed role for ${targets.map((t) => t.email).join(', ')} from ${prevRole} to ${nextRole}.`,
         beforeState: { role: prevRole },
-        afterState: { role: nextRole },
+        afterState: { role: nextRole, accountIds: targetIds },
       });
 
-      return res.status(200).json({ success: true, userId, role: nextRole });
+      return res.status(200).json({ success: true, userId: targetIds[0], accountIds: targetIds, role: nextRole });
     }
 
-    if (action === 'suspend-user') {
-      const userId = String(body.userId || body.id || '').trim();
+    if (action === 'suspend-user' || action === 'set-user-suspended') {
+      const targetIds = resolveTargetUserIds(body);
       const suspended = Boolean(body.suspended ?? body.isSuspended ?? true);
-      if (!userId) return res.status(400).json({ error: 'INVALID_REQUEST: userId is required.' });
-      if (userId === auth.uid) {
+      if (targetIds.length === 0) return res.status(400).json({ error: 'INVALID_REQUEST: userId or accountIds is required.' });
+      if (targetIds.includes(auth.uid)) {
         return res.status(400).json({ error: 'INVALID_REQUEST: You cannot suspend your own active account.' });
       }
 
-      let target: Record<string, any> | null = null;
-      if (isNeonConfigured()) {
-        await ensureNeonSchema();
-        const sql = getNeonSql();
-        const rows = (await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`) as Record<string, any>[];
-        target = rows[0] || null;
-      } else {
-        target = devMemoryStore.users.get(userId) || null;
-      }
-
-      if (!target) return res.status(404).json({ error: 'USER_NOT_FOUND' });
-      if ((target.role === 'super_admin' || isSuperAdminEmail(target.email)) && !auth.isSuperAdmin) {
-        return res.status(403).json({ error: 'FORBIDDEN: Cannot suspend a super_admin.' });
-      }
-      if (isSuperAdminEmail(target.email)) {
-        return res.status(403).json({ error: 'FORBIDDEN: Platform owner super_admin cannot be suspended.' });
-      }
-
-      if (isNeonConfigured()) {
-        const sql = getNeonSql();
-        await sql`UPDATE users SET is_suspended = ${suspended} WHERE id = ${userId}`;
-        if (suspended) {
-          await sql`UPDATE sessions SET revoked_at = NOW() WHERE user_id = ${userId} AND revoked_at IS NULL`;
+      const targets: Array<Record<string, any>> = [];
+      for (const uid of targetIds) {
+        let target: Record<string, any> | null = null;
+        if (isNeonConfigured()) {
+          await ensureNeonSchema();
+          const sql = getNeonSql();
+          const rows = (await sql`SELECT * FROM users WHERE id = ${uid} LIMIT 1`) as Record<string, any>[];
+          target = rows[0] || null;
+        } else {
+          target = devMemoryStore.users.get(uid) || null;
         }
-      } else {
-        target.is_suspended = suspended;
-        devMemoryStore.users.set(userId, target);
-        if (suspended) {
-          for (const sess of devMemoryStore.sessions.values()) {
-            if (sess.userId === userId) sess.revokedAt = Date.now();
+        if (!target) {
+          if (targetIds.length === 1) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+          continue;
+        }
+        if ((target.role === 'super_admin' || isSuperAdminEmail(target.email)) && !auth.isSuperAdmin) {
+          return res.status(403).json({ error: 'FORBIDDEN: Cannot suspend a super_admin.' });
+        }
+        if (isSuperAdminEmail(target.email)) {
+          return res.status(403).json({ error: 'FORBIDDEN: Platform owner super_admin cannot be suspended.' });
+        }
+        targets.push(target);
+      }
+      if (targets.length === 0) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+
+      const prevSuspended = Boolean(targets[0].is_suspended);
+      for (const target of targets) {
+        const uid = String(target.id);
+        if (isNeonConfigured()) {
+          const sql = getNeonSql();
+          await sql`UPDATE users SET is_suspended = ${suspended} WHERE id = ${uid}`;
+          if (suspended) {
+            await sql`UPDATE sessions SET revoked_at = NOW() WHERE user_id = ${uid} AND revoked_at IS NULL`;
+          }
+        } else {
+          target.is_suspended = suspended;
+          devMemoryStore.users.set(uid, target);
+          if (suspended) {
+            for (const sess of devMemoryStore.sessions.values()) {
+              if (sess.userId === uid) sess.revokedAt = Date.now();
+            }
           }
         }
       }
@@ -533,35 +572,43 @@ export default async function handler(req: any, res: any) {
         actorRole: auth.role,
         action: suspended ? 'SUSPEND_USER' : 'ACTIVATE_USER',
         resourceType: 'user',
-        resourceId: userId,
-        summary: `${suspended ? 'Suspended' : 'Re-activated'} account ${target.email}.`,
-        beforeState: { isSuspended: Boolean(target.is_suspended) },
-        afterState: { isSuspended: suspended },
+        resourceId: targetIds.join(','),
+        summary: `${suspended ? 'Suspended' : 'Re-activated'} account(s) ${targets.map((t) => t.email).join(', ')}.`,
+        beforeState: { isSuspended: prevSuspended },
+        afterState: { isSuspended: suspended, accountIds: targetIds },
       });
 
-      return res.status(200).json({ success: true, userId, isSuspended: suspended });
+      return res.status(200).json({ success: true, userId: targetIds[0], accountIds: targetIds, isSuspended: suspended });
     }
 
-    if (action === 'update-kyc') {
-      const userId = String(body.userId || body.id || '').trim();
+    if (action === 'update-kyc' || action === 'update-user-kyc') {
+      const targetIds = resolveTargetUserIds(body);
       const kycStatus = String(body.kycStatus || body.status || '').trim();
-      if (!userId || !['unverified', 'pending', 'verified', 'rejected'].includes(kycStatus)) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: Valid userId and kycStatus required.' });
+      if (targetIds.length === 0 || !['unverified', 'pending', 'verified', 'rejected'].includes(kycStatus)) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Valid userId/accountIds and kycStatus required.' });
       }
 
+      let updatedCount = 0;
       if (isNeonConfigured()) {
         await ensureNeonSchema();
         const sql = getNeonSql();
-        const rows = (await sql`
-          UPDATE users SET kyc_status = ${kycStatus} WHERE id = ${userId} RETURNING *
-        `) as Record<string, any>[];
-        if (!rows[0]) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+        for (const uid of targetIds) {
+          const rows = (await sql`
+            UPDATE users SET kyc_status = ${kycStatus} WHERE id = ${uid} RETURNING id
+          `) as Record<string, any>[];
+          if (rows[0]) updatedCount++;
+        }
       } else {
-        const target = devMemoryStore.users.get(userId);
-        if (!target) return res.status(404).json({ error: 'USER_NOT_FOUND' });
-        target.kyc_status = kycStatus;
-        devMemoryStore.users.set(userId, target);
+        for (const uid of targetIds) {
+          const target = devMemoryStore.users.get(uid);
+          if (target) {
+            target.kyc_status = kycStatus;
+            devMemoryStore.users.set(uid, target);
+            updatedCount++;
+          }
+        }
       }
+      if (updatedCount === 0) return res.status(404).json({ error: 'USER_NOT_FOUND' });
 
       await writeAuditLog({
         actorId: auth.uid,
@@ -569,27 +616,26 @@ export default async function handler(req: any, res: any) {
         actorRole: auth.role,
         action: 'UPDATE_USER_KYC',
         resourceType: 'user',
-        resourceId: userId,
-        summary: `Updated KYC status for user ${userId} to ${kycStatus}.`,
-        afterState: { kycStatus },
+        resourceId: targetIds.join(','),
+        summary: `Updated KYC status for ${targetIds.join(', ')} to ${kycStatus}.`,
+        afterState: { kycStatus, accountIds: targetIds },
       });
 
-      return res.status(200).json({ success: true, userId, kycStatus });
+      return res.status(200).json({ success: true, userId: targetIds[0], accountIds: targetIds, kycStatus });
     }
 
     if (action === 'delete-user') {
-      const rawIds: string[] = Array.isArray(body.userIds)
-        ? body.userIds.map((x: any) => String(x).trim()).filter(Boolean)
-        : [String(body.userId || body.id || '').trim()].filter(Boolean);
+      const rawIds = resolveTargetUserIds(body);
 
       if (rawIds.length === 0) {
-        return res.status(400).json({ error: 'INVALID_REQUEST: userId or userIds is required.' });
+        return res.status(400).json({ error: 'INVALID_REQUEST: userId, userIds, or accountIds is required.' });
       }
       if (rawIds.includes(auth.uid)) {
         return res.status(400).json({ error: 'INVALID_REQUEST: Cannot delete your own active account.' });
       }
 
-      let deletedCount = 0;
+      // Pre-validate ALL target users before deleting any linked account
+      const verifiedTargets: Array<Record<string, any>> = [];
       for (const uid of rawIds) {
         let target: Record<string, any> | null = null;
         if (isNeonConfigured()) {
@@ -607,7 +653,12 @@ export default async function handler(req: any, res: any) {
         if (target.role === 'super_admin' && !auth.isSuperAdmin) {
           return res.status(403).json({ error: 'FORBIDDEN: Only super_admin can delete a super_admin.' });
         }
+        verifiedTargets.push(target);
+      }
 
+      let deletedCount = 0;
+      for (const target of verifiedTargets) {
+        const uid = String(target.id);
         if (isNeonConfigured()) {
           const sql = getNeonSql();
           await sql`DELETE FROM users WHERE id = ${uid}`;
@@ -648,9 +699,11 @@ export default async function handler(req: any, res: any) {
     }
 
     if (action === 'verify-property') {
+      const patchObj = body.patch && typeof body.patch === 'object' ? body.patch : {};
       const propertyId = String(body.propertyId || body.id || '').trim();
-      const status = String(body.status || body.verificationStatus || '').trim();
-      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : '';
+      const status = String(body.status || body.verificationStatus || patchObj.verificationStatus || '').trim();
+      const rawNote = body.note ?? body.reviewNote ?? patchObj.reviewNote;
+      const note = typeof rawNote === 'string' ? rawNote.trim().slice(0, 1000) : '';
       if (!propertyId || !['Verified', 'Rejected', 'Pending'].includes(status)) {
         return res.status(400).json({ error: 'INVALID_REQUEST: Valid propertyId and status required.' });
       }
@@ -664,6 +717,16 @@ export default async function handler(req: any, res: any) {
       if (isNeonConfigured()) {
         await ensureNeonSchema();
         const sql = getNeonSql();
+        const rawPatch: Record<string, any> = {
+          isVerified,
+          verificationStatus: status,
+          verifiedBy: auth.email,
+          verifiedAt: nowIso,
+          reviewNote: note || null,
+        };
+        if (rejectedAt) {
+          rawPatch.rejectedAt = rejectedAt;
+        }
         const rows = (await sql`
           UPDATE properties
           SET is_verified = ${isVerified},
@@ -672,6 +735,7 @@ export default async function handler(req: any, res: any) {
               verified_at = ${nowIso}::timestamptz,
               review_note = ${note || null},
               rejected_at = ${rejectedAt}::timestamptz,
+              raw_payload = (COALESCE(raw_payload, '{}'::jsonb) - 'rejectedAt') || ${JSON.stringify(rawPatch)}::jsonb,
               updated_at = NOW()
           WHERE id = ${propertyId}
           RETURNING *
@@ -686,8 +750,16 @@ export default async function handler(req: any, res: any) {
         existing.verificationStatus = status;
         existing.verifiedBy = auth.email;
         existing.verifiedAt = nowIso;
-        existing.reviewNote = note || undefined;
-        if (rejectedAt) existing.rejectedAt = rejectedAt;
+        if (note) {
+          existing.reviewNote = note;
+        } else {
+          delete existing.reviewNote;
+        }
+        if (rejectedAt) {
+          existing.rejectedAt = rejectedAt;
+        } else {
+          delete existing.rejectedAt;
+        }
         devMemoryStore.properties.set(propertyId, existing);
         authorUid = existing.authorUid;
         propTitle = existing.title || propertyId;
@@ -717,7 +789,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, propertyId, verificationStatus: status, isVerified });
     }
 
-    if (action === 'set-listing-state') {
+    if (action === 'set-listing-state' || action === 'set-property-state') {
       const propertyId = String(body.propertyId || body.id || '').trim();
       const state = String(body.state || body.listingState || '').trim();
       if (!propertyId || !['Live', 'Draft', 'Removed'].includes(state)) {
@@ -728,7 +800,12 @@ export default async function handler(req: any, res: any) {
         await ensureNeonSchema();
         const sql = getNeonSql();
         const rows = (await sql`
-          UPDATE properties SET listing_state = ${state}, updated_at = NOW() WHERE id = ${propertyId} RETURNING id
+          UPDATE properties
+          SET listing_state = ${state},
+              raw_payload = COALESCE(raw_payload, '{}'::jsonb) || ${JSON.stringify({ listingState: state })}::jsonb,
+              updated_at = NOW()
+          WHERE id = ${propertyId}
+          RETURNING id
         `) as Record<string, any>[];
         if (!rows[0]) return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
       } else {
@@ -752,7 +829,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, propertyId, listingState: state });
     }
 
-    if (action === 'set-availability') {
+    if (action === 'set-availability' || action === 'set-property-availability') {
       const propertyId = String(body.propertyId || body.id || '').trim();
       const availability = String(body.availability || '').trim();
       if (!propertyId || !['Available', 'Sold', 'Reserved'].includes(availability)) {
@@ -763,7 +840,12 @@ export default async function handler(req: any, res: any) {
         await ensureNeonSchema();
         const sql = getNeonSql();
         const rows = (await sql`
-          UPDATE properties SET availability = ${availability}, updated_at = NOW() WHERE id = ${propertyId} RETURNING id
+          UPDATE properties
+          SET availability = ${availability},
+              raw_payload = COALESCE(raw_payload, '{}'::jsonb) || ${JSON.stringify({ availability })}::jsonb,
+              updated_at = NOW()
+          WHERE id = ${propertyId}
+          RETURNING id
         `) as Record<string, any>[];
         if (!rows[0]) return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
       } else {
@@ -791,17 +873,35 @@ export default async function handler(req: any, res: any) {
       const propertyId = String(body.propertyId || body.id || '').trim();
       if (!propertyId) return res.status(400).json({ error: 'INVALID_REQUEST: propertyId is required.' });
 
+      const storageKeysToPurge: string[] = [];
       if (isNeonConfigured()) {
         await ensureNeonSchema();
         const sql = getNeonSql();
-        const rows = (await sql`DELETE FROM properties WHERE id = ${propertyId} RETURNING id, title`) as Record<string, any>[];
-        if (!rows[0]) return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
+        const propRows = (await sql`SELECT * FROM properties WHERE id = ${propertyId} LIMIT 1`) as Record<string, any>[];
+        if (!propRows[0]) return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
+        storageKeysToPurge.push(...collectPropertyStorageKeys(mapPropertyRowToDomain(propRows[0])));
+
+        const assetRows = (await sql`
+          SELECT storage_key FROM media_assets WHERE property_id = ${propertyId}
+        `) as Record<string, any>[];
+        for (const asset of assetRows) {
+          if (typeof asset.storage_key === 'string' && asset.storage_key.trim()) {
+            storageKeysToPurge.push(asset.storage_key.trim());
+          }
+        }
+
+        const deleted = (await sql`DELETE FROM properties WHERE id = ${propertyId} RETURNING id`) as Record<string, any>[];
+        if (!deleted[0]) return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
       } else {
-        if (!devMemoryStore.properties.has(propertyId)) {
+        const existing = devMemoryStore.properties.get(propertyId);
+        if (!existing) {
           return res.status(404).json({ error: 'PROPERTY_NOT_FOUND' });
         }
+        storageKeysToPurge.push(...collectPropertyStorageKeys(existing));
         devMemoryStore.properties.delete(propertyId);
       }
+
+      await deleteStorageKeysBestEffort(storageKeysToPurge);
 
       await writeAuditLog({
         actorId: auth.uid,
@@ -833,9 +933,13 @@ export default async function handler(req: any, res: any) {
     }
 
     if (action === 'review-document') {
+      const patchObj = body.patch && typeof body.patch === 'object' ? body.patch : {};
       const documentId = String(body.documentId || body.id || '').trim();
-      const reviewStatus = String(body.reviewStatus || body.nextStatus || body.status || '').trim();
-      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : '';
+      const reviewStatus = String(
+        body.reviewStatus || body.nextStatus || body.status || patchObj.reviewStatus || ''
+      ).trim();
+      const rawNote = body.note ?? body.reviewNote ?? patchObj.reviewNote;
+      const note = typeof rawNote === 'string' ? rawNote.trim().slice(0, 1000) : '';
       if (!documentId || !['Uploaded', 'InReview', 'Checked', 'NeedsAttention'].includes(reviewStatus)) {
         return res.status(400).json({ error: 'INVALID_REQUEST: Valid documentId and reviewStatus required.' });
       }
@@ -847,12 +951,19 @@ export default async function handler(req: any, res: any) {
       if (isNeonConfigured()) {
         await ensureNeonSchema();
         const sql = getNeonSql();
+        const payloadPatch = {
+          reviewStatus,
+          reviewedBy: auth.email,
+          reviewedAt: nowIso,
+          reviewNote: note || null,
+        };
         const rows = (await sql`
           UPDATE user_documents
           SET review_status = ${reviewStatus},
               reviewed_by = ${auth.email},
               reviewed_at = ${nowIso}::timestamptz,
-              review_note = ${note || null}
+              review_note = ${note || null},
+              payload = COALESCE(payload, '{}'::jsonb) || ${JSON.stringify(payloadPatch)}::jsonb
           WHERE id = ${documentId}
           RETURNING *
         `) as Record<string, any>[];
@@ -865,7 +976,11 @@ export default async function handler(req: any, res: any) {
         existing.reviewStatus = reviewStatus;
         existing.reviewedBy = auth.email;
         existing.reviewedAt = nowIso;
-        existing.reviewNote = note || undefined;
+        if (note) {
+          existing.reviewNote = note;
+        } else {
+          delete existing.reviewNote;
+        }
         devMemoryStore.user_documents.set(documentId, existing);
         ownerUid = existing.ownerUid;
         docName = existing.name || documentId;
@@ -950,6 +1065,81 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, purchaseId, status });
     }
 
+    if (action === 'update-transaction') {
+      const patchObj = body.patch && typeof body.patch === 'object' ? body.patch : {};
+      const transactionId = String(body.transactionId || body.id || '').trim();
+      const nextStatus = String(body.status ?? patchObj.status ?? '').trim();
+      const nextDepositStatusRaw = body.depositStatus ?? patchObj.depositStatus;
+      const nextEscrowRefRaw = body.escrowReference ?? patchObj.escrowReference;
+
+      if (!transactionId || !VALID_TRANSACTION_STATUSES.has(nextStatus)) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Valid transactionId and transaction status required.' });
+      }
+      if (nextDepositStatusRaw !== undefined && !VALID_DEPOSIT_STATUSES.has(String(nextDepositStatusRaw))) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Invalid depositStatus.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      let existingTx: TransactionRecord | null = null;
+      if (isNeonConfigured()) {
+        await ensureNeonSchema();
+        const sql = getNeonSql();
+        const rows = (await sql`SELECT payload FROM transactions WHERE id = ${transactionId} LIMIT 1`) as Record<string, any>[];
+        existingTx = (rows[0]?.payload as TransactionRecord) || null;
+        if (!existingTx) return res.status(404).json({ error: 'TRANSACTION_NOT_FOUND' });
+
+        const updatedTx: TransactionRecord = {
+          ...existingTx,
+          status: nextStatus as TransactionRecord['status'],
+          ...(nextDepositStatusRaw ? { depositStatus: String(nextDepositStatusRaw) as TransactionRecord['depositStatus'] } : {}),
+          ...(typeof nextEscrowRefRaw === 'string' && nextEscrowRefRaw.trim()
+            ? { escrowReference: nextEscrowRefRaw.trim().slice(0, 120) }
+            : {}),
+          updatedAt: nowIso,
+        };
+        await sql`
+          UPDATE transactions
+          SET status = ${updatedTx.status},
+              payload = ${JSON.stringify(updatedTx)}::jsonb,
+              updated_at = ${nowIso}::timestamptz
+          WHERE id = ${transactionId}
+        `;
+        mockTransactionsStore.set(transactionId, updatedTx);
+        existingTx = updatedTx;
+      } else {
+        const memTx = mockTransactionsStore.get(transactionId);
+        if (!memTx) return res.status(404).json({ error: 'TRANSACTION_NOT_FOUND' });
+        const updatedTx: TransactionRecord = {
+          ...memTx,
+          status: nextStatus as TransactionRecord['status'],
+          ...(nextDepositStatusRaw ? { depositStatus: String(nextDepositStatusRaw) as TransactionRecord['depositStatus'] } : {}),
+          ...(typeof nextEscrowRefRaw === 'string' && nextEscrowRefRaw.trim()
+            ? { escrowReference: nextEscrowRefRaw.trim().slice(0, 120) }
+            : {}),
+          updatedAt: nowIso,
+        };
+        mockTransactionsStore.set(transactionId, updatedTx);
+        existingTx = updatedTx;
+      }
+
+      await writeAuditLog({
+        actorId: auth.uid,
+        actorEmail: auth.email,
+        actorRole: auth.role,
+        action: 'UPDATE_TRANSACTION_STATUS',
+        resourceType: 'transaction',
+        resourceId: transactionId,
+        summary: `Updated escrow transaction ${transactionId} to ${existingTx.status}.`,
+        afterState: {
+          status: existingTx.status,
+          depositStatus: existingTx.depositStatus,
+          escrowReference: existingTx.escrowReference,
+        },
+      });
+
+      return res.status(200).json({ success: true, transaction: existingTx });
+    }
+
     // ------------------------------------------------------------------------
     // 6. REPORTS & MODERATION
     // ------------------------------------------------------------------------
@@ -1006,6 +1196,50 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, reportId, deleted: true });
     }
 
+    if (action === 'resolve-report') {
+      const reportId = String(body.reportId || body.id || '').trim();
+      const status = String(body.status || 'resolved').trim().toLowerCase();
+      if (!reportId) return res.status(400).json({ error: 'INVALID_REQUEST: reportId is required.' });
+      const nowIso = new Date().toISOString();
+
+      if (isNeonConfigured()) {
+        await ensureNeonSchema();
+        const sql = getNeonSql();
+        const resolutionPatch = {
+          status: status || 'resolved',
+          resolvedAt: nowIso,
+          resolvedBy: auth.email,
+        };
+        const rows = (await sql`
+          UPDATE reports
+          SET payload = COALESCE(payload, '{}'::jsonb) || ${JSON.stringify(resolutionPatch)}::jsonb
+          WHERE id = ${reportId}
+          RETURNING *
+        `) as Record<string, any>[];
+        if (!rows[0]) return res.status(404).json({ error: 'REPORT_NOT_FOUND' });
+      } else {
+        const existing = devMemoryStore.reports.get(reportId);
+        if (!existing) return res.status(404).json({ error: 'REPORT_NOT_FOUND' });
+        existing.status = status || 'resolved';
+        existing.resolvedAt = nowIso;
+        existing.resolvedBy = auth.email;
+        devMemoryStore.reports.set(reportId, existing);
+      }
+
+      await writeAuditLog({
+        actorId: auth.uid,
+        actorEmail: auth.email,
+        actorRole: auth.role,
+        action: 'RESOLVE_REPORT',
+        resourceType: 'report',
+        resourceId: reportId,
+        summary: `Marked abuse report ${reportId} as ${status || 'resolved'}.`,
+        afterState: { status: status || 'resolved', resolvedAt: nowIso },
+      });
+
+      return res.status(200).json({ success: true, reportId, status: status || 'resolved' });
+    }
+
     // ------------------------------------------------------------------------
     // 7. 3D RECONSTRUCTION WORKER OPS
     // ------------------------------------------------------------------------
@@ -1047,6 +1281,40 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, auditLogs: logs.slice(0, limit) });
     }
 
+    if (action === 'audit-log') {
+      const entryObj = body.entry && typeof body.entry === 'object' ? body.entry : body;
+      const auditAction = String(entryObj.action || '').trim().slice(0, 120);
+      const resourceType = String(entryObj.resourceType || 'system').trim();
+      const resourceId = String(entryObj.resourceId || '').trim().slice(0, 160);
+      const summary = String(entryObj.summary || '').trim().slice(0, 1000);
+      const allowedResourceTypes = new Set([
+        'property',
+        'user',
+        'document',
+        'purchase',
+        'transaction',
+        'report',
+        'system',
+      ]);
+      if (!auditAction || !resourceId || !summary || !allowedResourceTypes.has(resourceType)) {
+        return res.status(400).json({ error: 'INVALID_REQUEST: Valid action, resourceType, resourceId, and summary are required.' });
+      }
+
+      await writeAuditLog({
+        actorId: auth.uid,
+        actorEmail: auth.email,
+        actorRole: auth.role,
+        action: auditAction,
+        resourceType: resourceType as AuditLogEntry['resourceType'],
+        resourceId,
+        summary,
+        beforeState: entryObj.beforeState && typeof entryObj.beforeState === 'object' ? entryObj.beforeState : null,
+        afterState: entryObj.afterState && typeof entryObj.afterState === 'object' ? entryObj.afterState : null,
+      });
+
+      return res.status(200).json({ success: true });
+    }
+
     // ------------------------------------------------------------------------
     // 9. SYSTEM SETTINGS
     // ------------------------------------------------------------------------
@@ -1083,13 +1351,13 @@ export default async function handler(req: any, res: any) {
             : current.defaultCurrency,
         storageProvider:
           incoming.storageProvider &&
-          ['cloudflare_r2', 'gcs', 'aws_s3', 'vercel_blob'].includes(incoming.storageProvider)
+          ['neon_storage', 'cloudflare_r2', 'gcs', 'aws_s3', 'vercel_blob'].includes(incoming.storageProvider)
             ? incoming.storageProvider
             : current.storageProvider,
         maxUploadImagesPerProperty:
           typeof incoming.maxUploadImagesPerProperty === 'number' &&
           Number.isFinite(incoming.maxUploadImagesPerProperty)
-            ? Math.min(100, Math.max(1, Math.round(incoming.maxUploadImagesPerProperty)))
+            ? Math.min(50, Math.max(1, Math.round(incoming.maxUploadImagesPerProperty)))
             : current.maxUploadImagesPerProperty,
         seoSiteTitle:
           typeof incoming.seoSiteTitle === 'string' && incoming.seoSiteTitle.trim()
@@ -1142,8 +1410,11 @@ export default async function handler(req: any, res: any) {
           error: 'FORBIDDEN: Only super_admin is authorized to execute reset-properties-keep-users.',
         });
       }
-      if (body.confirm === false) {
-        return res.status(400).json({ error: 'CONFIRMATION_REQUIRED: Reset cancelled.' });
+      const isConfirmed = body.confirmation === 'RESET' || body.confirm === true;
+      if (!isConfirmed) {
+        return res.status(400).json({
+          error: 'CONFIRMATION_REQUIRED: Explicit confirmation (confirmation="RESET" or confirm=true) is required.',
+        });
       }
 
       const timestamp = new Date().toISOString();
@@ -1152,19 +1423,36 @@ export default async function handler(req: any, res: any) {
         await ensureNeonSchema();
         const sql = getNeonSql();
 
-        const countRows = (await sql`
-          SELECT
-            (SELECT COUNT(*)::int FROM properties) AS props_count,
-            (SELECT COUNT(*)::int FROM users) AS users_count
-        `) as Record<string, any>[];
+        const [countRows, propRows, assetRows] = await Promise.all([
+          sql`
+            SELECT
+              (SELECT COUNT(*)::int FROM properties) AS props_count,
+              (SELECT COUNT(*)::int FROM users) AS users_count
+          `,
+          sql`SELECT * FROM properties`,
+          sql`
+            SELECT storage_key FROM media_assets
+            WHERE property_id IS NOT NULL OR storage_key LIKE 'properties/%'
+          `,
+        ]);
 
-        const deletedProperties = Number(countRows[0]?.props_count || 0);
-        const preservedUsers = Number(countRows[0]?.users_count || 0);
+        const keysToPurge: string[] = [];
+        for (const pRow of propRows as Record<string, any>[]) {
+          keysToPurge.push(...collectPropertyStorageKeys(mapPropertyRowToDomain(pRow)));
+        }
+        for (const aRow of assetRows as Record<string, any>[]) {
+          if (typeof aRow.storage_key === 'string' && aRow.storage_key.trim()) {
+            keysToPurge.push(aRow.storage_key.trim());
+          }
+        }
+
+        const deletedProperties = Number((countRows as Record<string, any>[])[0]?.props_count || 0);
+        const preservedUsers = Number((countRows as Record<string, any>[])[0]?.users_count || 0);
         const auditId = `aud_reset_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const summary = `Super admin ${auth.email} cleared ${deletedProperties} properties while strictly preserving ${preservedUsers} user accounts.`;
 
         await sql.transaction([
-          sql`DELETE FROM media_assets`,
+          sql`DELETE FROM media_assets WHERE property_id IS NOT NULL OR storage_key LIKE 'properties/%'`,
           sql`DELETE FROM reviews`,
           sql`DELETE FROM reports`,
           sql`DELETE FROM viewing_appointments`,
@@ -1189,6 +1477,9 @@ export default async function handler(req: any, res: any) {
           `,
         ]);
 
+        // Purge deleted property storage objects best-effort (never touching user_documents/)
+        await deleteStorageKeysBestEffort(keysToPurge);
+
         // Also clear in-memory caches for transactions & control plane jobs
         mockTransactionsStore.clear();
         controlPlaneJobs.clear();
@@ -1205,6 +1496,10 @@ export default async function handler(req: any, res: any) {
       }
 
       // Non-production local dev adapter reset
+      const memKeysToPurge: string[] = [];
+      for (const prop of devMemoryStore.properties.values()) {
+        memKeysToPurge.push(...collectPropertyStorageKeys(prop));
+      }
       const deletedProperties = devMemoryStore.properties.size;
       const preservedUsers = devMemoryStore.users.size;
       devMemoryStore.properties.clear();
@@ -1215,6 +1510,7 @@ export default async function handler(req: any, res: any) {
       devMemoryStore.purchases.clear();
       mockTransactionsStore.clear();
       controlPlaneJobs.clear();
+      await deleteStorageKeysBestEffort(memKeysToPurge);
 
       const summary = `Local adapter reset cleared ${deletedProperties} properties while preserving ${preservedUsers} users.`;
       await writeAuditLog({

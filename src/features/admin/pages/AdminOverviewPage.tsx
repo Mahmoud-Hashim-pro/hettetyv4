@@ -74,8 +74,12 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
   const pendingTotal = metrics.pendingVerifications + metrics.pendingDocuments;
 
   const formatEgpCompact = (amount: number) => {
-    if (amount >= 1_000_000) return `${(amount / 1_000_000).toFixed(2)}M`;
-    if (amount >= 1_000) return `${(amount / 1_000).toFixed(1)}K`;
+    if (amount >= 1_000_000) {
+      return isRtl ? `${(amount / 1_000_000).toFixed(2)} مليون` : `${(amount / 1_000_000).toFixed(2)}M`;
+    }
+    if (amount >= 1_000) {
+      return isRtl ? `${(amount / 1_000).toFixed(1)} ألف` : `${(amount / 1_000).toFixed(1)}K`;
+    }
     return amount.toLocaleString();
   };
 
@@ -186,8 +190,8 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
     {
       id: 'escrow',
       section: 'escrow' as AdminSectionId,
-      label: isRtl ? 'حجم الضمان النشط (EGP)' : 'Active Escrow Volume',
-      value: `${formatEgpCompact(metrics.activeEscrowVolumeEGP)} EGP`,
+      label: isRtl ? 'حجم الضمان النشط (ج.م)' : 'Active Escrow Volume',
+      value: `${formatEgpCompact(metrics.activeEscrowVolumeEGP)} ${isRtl ? 'ج.م' : 'EGP'}`,
       sub: isRtl
         ? `${metrics.activeEscrowCount} صفقات ضمان جارية`
         : `${metrics.activeEscrowCount} active escrow deals`,
@@ -377,7 +381,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 divide-y md:divide-y-0 md:divide-x rtl:md:divide-x-reverse divide-slate-100 dark:divide-slate-800">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 divide-y xl:divide-y-0 xl:divide-x rtl:xl:divide-x-reverse divide-slate-100 dark:divide-slate-800">
           {metrics.servicesHealth.map((svc) => (
             <div key={svc.id} className="p-5 flex flex-col justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
               <div className="space-y-3">
@@ -442,7 +446,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-slate-700 dark:text-slate-200">{bar.label}</span>
                     <span className="font-mono font-bold text-slate-900 dark:text-white">
-                      {bar.count} <span className="text-slate-400 font-normal">({pct}%)</span>
+                      {bar.count} <span className="text-slate-500 dark:text-slate-400 font-normal">({pct}%)</span>
                     </span>
                   </div>
                   <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
@@ -522,7 +526,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
                     <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-brand-600/10 text-brand-700 dark:bg-brand-500/20 dark:text-brand-200">
                       {entry.action}
                     </span>
-                    <span className="text-[10px] text-slate-400 font-medium">
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
                       {formatRelativeTime(entry.createdAt)}
                     </span>
                   </div>
@@ -531,7 +535,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
                   </p>
                   <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
                     <span className="truncate">{entry.actorEmail}</span>
-                    <span className="uppercase font-bold text-slate-400">{entry.resourceType}</span>
+                    <span className="uppercase font-bold text-slate-500 dark:text-slate-400">{entry.resourceType}</span>
                   </div>
                 </div>
               ))}

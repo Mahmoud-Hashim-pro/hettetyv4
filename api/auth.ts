@@ -1,6 +1,7 @@
 /**
  * HETTETY v4 — Neon Serverless Authentication API (/api/auth)
- * Actions: register | login | logout | me | update-profile
+ * Actions: register | login | logout | me | update-profile | google-start | google-status
+ * Plus Google OAuth 2.0 callback handler on `GET /api/auth?code=...&state=...`.
  */
 
 import crypto from 'crypto';
@@ -24,10 +25,14 @@ import {
   hashToken,
   signAuthToken,
   extractBearerToken,
-  verifyAuthHeader,
   verifyAuthHeaderAsync,
   getQueryParams,
   getJsonBody,
+  getGoogleClientId,
+  getGoogleClientSecret,
+  isGoogleOAuthConfigured,
+  signOAuthState,
+  verifyOAuthState,
 } from './_lib/auth.js';
 
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
@@ -130,6 +135,55 @@ async function findUserById(id: string): Promise<Record<string, any> | null> {
   return devMemoryStore.users.get(id) || null;
 }
 
+function resolveAppOrigin(req: any, requestedOrigin?: string): string {
+  const candidates: string[] = [];
+  if (typeof requestedOrigin === 'string' && requestedOrigin.trim()) {
+    candidates.push(requestedOrigin.trim());
+  }
+  const hostHeader = req?.headers?.['x-forwarded-host'] || req?.headers?.host;
+  if (hostHeader && typeof hostHeader === 'string') {
+    const cleanHost = hostHeader.split(',')[0].trim();
+    const isLocal = cleanHost.startsWith('localhost') || cleanHost.startsWith('127.0.0.1');
+    const proto = String(req?.headers?.['x-forwarded-proto'] || (isLocal ? 'http' : 'https'))
+      .split(',')[0]
+      .trim();
+    candidates.push(`${proto}://${cleanHost}`);
+  }
+  if (process.env.APP_URL) candidates.push(process.env.APP_URL.trim());
+  if (process.env.VERCEL_URL) {
+    const vUrl = process.env.VERCEL_URL.trim();
+    candidates.push(vUrl.startsWith('http') ? vUrl : `https://${vUrl}`);
+  }
+
+  for (const raw of candidates) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      const host = parsed.hostname.toLowerCase();
+      const allowedHost =
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === 'hettety.vercel.app' ||
+        host.endsWith('.vercel.app') ||
+        (process.env.APP_URL && new URL(process.env.APP_URL).hostname.toLowerCase() === host);
+      if (allowedHost) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed candidate origin
+    }
+  }
+  return 'https://hettety.vercel.app';
+}
+
+function sendRedirect(res: any, targetUrl: string) {
+  if (typeof res?.redirect === 'function') {
+    return res.redirect(302, targetUrl);
+  }
+  res.setHeader?.('Location', targetUrl);
+  return res.status(302).end();
+}
+
 export default async function handler(req: any, res: any) {
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST' && req.method !== 'GET') {
@@ -137,15 +191,215 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const query = getQueryParams(req);
+  const body = getJsonBody(req);
+
+  // Google OAuth 2.0 callback check (before production DATABASE_URL gate so error redirects still work cleanly)
+  if (req.method === 'GET' && !query.action && (query.code || query.error)) {
+    const parsedState = query.state ? verifyOAuthState(query.state) : null;
+    const origin = parsedState?.origin || resolveAppOrigin(req);
+    const mode = parsedState?.mode || 'login';
+
+    if (!parsedState) {
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=google_state_invalid`);
+    }
+    if (query.error) {
+      const code = query.error === 'access_denied' ? 'cancelled' : 'google_failed';
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=${code}`);
+    }
+    if (!isGoogleOAuthConfigured()) {
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=google_not_configured`);
+    }
+    if (process.env.NODE_ENV === 'production' && !isNeonConfigured()) {
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=database_unavailable`);
+    }
+
+    try {
+      const redirectUri = `${origin}/api/auth`;
+      const tokenParams = new URLSearchParams({
+        code: String(query.code),
+        client_id: getGoogleClientId(),
+        client_secret: getGoogleClientSecret(),
+        redirect_uri: redirectUri,
+        grant_type: 'authorization_code',
+      });
+
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenParams.toString(),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, any>;
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        console.error('[api/auth] Google token exchange failed:', tokenRes.status, tokenJson?.error);
+        return sendRedirect(res, `${origin}/#${mode}?auth_error=google_failed`);
+      }
+
+      const userInfoRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const profile = (await userInfoRes.json().catch(() => ({}))) as Record<string, any>;
+      const cleanEmail = normalizeEmail(profile.email || '');
+      if (!userInfoRes.ok || !EMAIL_REGEX.test(cleanEmail) || profile.email_verified === false) {
+        return sendRedirect(res, `${origin}/#${mode}?auth_error=google_unverified`);
+      }
+
+      const displayName =
+        String(profile.name || cleanEmail.split('@')[0] || 'User')
+          .trim()
+          .slice(0, 120) || 'User';
+      const avatarUrl =
+        typeof profile.picture === 'string' && profile.picture.startsWith('http')
+          ? profile.picture.slice(0, 500)
+          : null;
+
+      const existing = await findUserByEmail(cleanEmail);
+      if (existing?.is_suspended) {
+        return sendRedirect(res, `${origin}/#${mode}?auth_error=suspended`);
+      }
+
+      const effectiveRole = resolveEffectiveRole(cleanEmail, existing?.role || 'buyer');
+      const nowIso = new Date().toISOString();
+      let savedRow: Record<string, any>;
+
+      if (isNeonConfigured()) {
+        await ensureNeonSchema();
+        const sql = getNeonSql();
+        if (existing) {
+          const updated = (await sql`
+            UPDATE users
+            SET name = COALESCE(NULLIF(name, ''), ${displayName}),
+                avatar_url = COALESCE(${avatarUrl}, avatar_url),
+                role = ${effectiveRole},
+                last_login_at = ${nowIso}::timestamptz
+            WHERE id = ${existing.id}
+            RETURNING *
+          `) as Record<string, any>[];
+          savedRow = updated[0];
+        } else {
+          const canRegister = await isPublicRegistrationEnabled();
+          if (!canRegister && !isSuperAdminEmail(cleanEmail)) {
+            return sendRedirect(res, `${origin}/#${mode}?auth_error=registration_disabled`);
+          }
+          const newId = `usr_${crypto.randomUUID()}`;
+          const inserted = (await sql`
+            INSERT INTO users (
+              id, email, password_hash, name, phone, role, kyc_status, is_suspended,
+              avatar_url, preferences, created_at, last_login_at
+            )
+            VALUES (
+              ${newId}, ${cleanEmail}, ${null}, ${displayName}, '',
+              ${effectiveRole}, 'unverified', FALSE, ${avatarUrl}, '',
+              ${nowIso}::timestamptz, ${nowIso}::timestamptz
+            )
+            RETURNING *
+          `) as Record<string, any>[];
+          savedRow = inserted[0];
+        }
+      } else {
+        if (existing) {
+          existing.name = existing.name || displayName;
+          existing.avatar_url = avatarUrl || existing.avatar_url || null;
+          existing.role = effectiveRole;
+          existing.last_login_at = nowIso;
+          devMemoryStore.users.set(existing.id, existing);
+          savedRow = existing;
+        } else {
+          const newId = `usr_${crypto.randomUUID()}`;
+          savedRow = {
+            id: newId,
+            email: cleanEmail,
+            password_hash: null,
+            name: displayName,
+            phone: '',
+            role: effectiveRole,
+            kyc_status: 'unverified',
+            is_suspended: false,
+            avatar_url: avatarUrl,
+            preferences: '',
+            created_at: nowIso,
+            last_login_at: nowIso,
+          };
+          devMemoryStore.users.set(newId, savedRow);
+        }
+      }
+
+      const sanitized = sanitizeUserRow(savedRow);
+      const { token } = await createSessionForUser(sanitized);
+
+      await writeAuditLog({
+        actorId: sanitized.id,
+        actorEmail: sanitized.email,
+        actorRole: sanitized.role,
+        action: existing ? 'USER_GOOGLE_LOGIN' : 'USER_GOOGLE_REGISTERED',
+        resourceType: 'user',
+        resourceId: sanitized.id,
+        summary: `User ${sanitized.email} authenticated via Google OAuth.`,
+        afterState: { email: sanitized.email, role: sanitized.role },
+      });
+
+      return sendRedirect(res, `${origin}/#auth-callback?token=${encodeURIComponent(token)}`);
+    } catch (oauthErr: any) {
+      console.error('[api/auth] Google OAuth callback error:', oauthErr?.message || oauthErr);
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=google_failed`);
+    }
+  }
+
+  const action = String(body.action || query.action || (req.method === 'GET' ? 'me' : '')).trim();
+
+  if (action === 'google-status') {
+    const origin = resolveAppOrigin(req, query.origin);
+    return res.status(200).json({
+      configured: isGoogleOAuthConfigured(),
+      redirectUri: `${origin}/api/auth`,
+    });
+  }
+
+  if (action === 'google-start') {
+    const mode = query.mode === 'register' || body.mode === 'register' ? 'register' : 'login';
+    const origin = resolveAppOrigin(req, query.origin || body.origin);
+    const redirectUri = `${origin}/api/auth`;
+
+    if (!isGoogleOAuthConfigured()) {
+      if (query.format === 'json') {
+        return res.status(200).json({
+          configured: false,
+          error: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+          redirectUri,
+        });
+      }
+      return sendRedirect(res, `${origin}/#${mode}?auth_error=google_not_configured`);
+    }
+
+    const state = signOAuthState({ mode, origin });
+    const params = new URLSearchParams({
+      client_id: getGoogleClientId(),
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid email profile',
+      state,
+      prompt: 'select_account',
+      access_type: 'online',
+    });
+    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+
+    if (query.format === 'json') {
+      return res.status(200).json({
+        configured: true,
+        authUrl,
+        redirectUri,
+      });
+    }
+    return sendRedirect(res, authUrl);
+  }
+
   if (process.env.NODE_ENV === 'production' && !isNeonConfigured()) {
     return res.status(503).json({
       error: 'DATABASE_NOT_CONFIGURED: Neon DATABASE_URL is required in production.',
     });
   }
-
-  const query = getQueryParams(req);
-  const body = getJsonBody(req);
-  const action = String(body.action || query.action || (req.method === 'GET' ? 'me' : '')).trim();
 
   try {
     // ------------------------------------------------------------------------

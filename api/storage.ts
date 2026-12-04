@@ -34,6 +34,16 @@ function inferAssetType(mimeType: string, key: string): string {
   return 'image';
 }
 
+function isPublicListingMediaKey(key: string): boolean {
+  const normalized = key.replace(/^\/+/, '').toLowerCase();
+  if (!normalized.startsWith('properties/')) return false;
+  return !/\/(legal|private|confidential|contracts|deeds|3d\/raw)\//.test(normalized);
+}
+
+function stablePublicAssetUrl(key: string): string {
+  return `/api/storage?action=file&path=${encodeURIComponent(key)}`;
+}
+
 async function recordMediaAssetMetadata(params: {
   id: string;
   propertyId?: string | null;
@@ -94,6 +104,33 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json({ success: true, ...health });
   }
 
+  // Stable public redirect for non-confidential property listing photos/panoramas/videos
+  // (avoids 7-day presigned URL expiration breaking saved property cards)
+  if (req.method === 'GET' && action === 'file') {
+    if (!isNeonStorageConfigured()) {
+      return res.status(503).json({ error: 'NEON_STORAGE_NOT_CONFIGURED' });
+    }
+    const rawPath = String(query.path || '').trim();
+    if (!rawPath) {
+      return res.status(400).json({ error: 'INVALID_REQUEST: path is required.' });
+    }
+    try {
+      const key = sanitizeStorageKey(rawPath);
+      if (!isPublicListingMediaKey(key)) {
+        const auth = await verifyAuthHeaderAsync(req);
+        if (!auth || (!auth.isAdmin && !key.includes(auth.uid))) {
+          return res.status(403).json({ error: 'FORBIDDEN: Private assets require signed access.' });
+        }
+      }
+      const signed = await createPresignedDownloadUrl(key, 3600);
+      res.setHeader?.('Location', signed.url);
+      res.setHeader?.('Cache-Control', isPublicListingMediaKey(key) ? 'public, max-age=1800' : 'private, no-store');
+      return res.status(302).end();
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Invalid storage path.' });
+    }
+  }
+
   if (!isNeonStorageConfigured()) {
     return res.status(503).json({
       error:
@@ -125,6 +162,7 @@ export default async function handler(req: any, res: any) {
 
       const presigned = await createPresignedUploadUrl(key, contentType, 900);
       const preview = await createPresignedDownloadUrl(key, 3600 * 24 * 7);
+      const publicUrl = isPublicListingMediaKey(key) ? stablePublicAssetUrl(key) : preview.url;
 
       await recordMediaAssetMetadata({
         id: `media_${crypto.randomBytes(8).toString('hex')}`,
@@ -132,7 +170,7 @@ export default async function handler(req: any, res: any) {
         ownerUid: auth.uid,
         assetType: inferAssetType(contentType, key),
         storageKey: key,
-        publicUrl: preview.url,
+        publicUrl,
         mimeType: contentType,
         sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
       });
@@ -140,7 +178,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         success: true,
         uploadUrl: presigned.uploadUrl,
-        downloadUrl: preview.url,
+        downloadUrl: publicUrl,
         storagePath: presigned.key,
         bucket: presigned.bucket,
         expiresIn: presigned.expiresIn,
@@ -188,6 +226,7 @@ export default async function handler(req: any, res: any) {
       const key = sanitizeStorageKey(rawPath);
       const uploaded = await uploadBufferToNeonStorage(key, buffer, contentType);
       const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      const publicUrl = isPublicListingMediaKey(key) ? stablePublicAssetUrl(key) : uploaded.url;
 
       await recordMediaAssetMetadata({
         id: `media_${crypto.randomBytes(8).toString('hex')}`,
@@ -195,7 +234,7 @@ export default async function handler(req: any, res: any) {
         ownerUid: auth.uid,
         assetType: inferAssetType(contentType, key),
         storageKey: uploaded.key,
-        publicUrl: uploaded.url,
+        publicUrl,
         mimeType: contentType,
         sizeBytes: uploaded.sizeBytes,
         sha256,
@@ -204,7 +243,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         success: true,
         storagePath: uploaded.key,
-        url: uploaded.url,
+        url: publicUrl,
         bucket: uploaded.bucket,
         sizeBytes: uploaded.sizeBytes,
         sha256,

@@ -21,6 +21,7 @@ import {
   db,
   signOut,
   onAuthStateChanged,
+  completeSessionFromToken,
   doc,
   getDoc,
   setDoc,
@@ -175,6 +176,7 @@ export default function App() {
   const [isAiSearching, setIsAiSearching] = useState(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [showCompare, setShowCompare] = useState(false);
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
   const [savedSearches, setSavedSearches] = useState<SavedSearchItem[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('hettety_saved_searches') || '[]');
@@ -209,11 +211,31 @@ export default function App() {
     requestAnimationFrame(settle);
   };
 
-  // Hash-based routing
+  // Hash-based routing + Google OAuth callback handling
   useEffect(() => {
     const handleHashChange = () => {
       const raw = window.location.hash.replace('#', '');
-      const [page, param] = raw.split('/');
+      const [hashPath, hashQuery] = raw.split('?');
+      const [page, param] = (hashPath || '').split('/');
+
+      if (page === 'auth-callback') {
+        const params = new URLSearchParams(hashQuery || '');
+        const token = params.get('token');
+        if (token) {
+          completeSessionFromToken(token)
+            .then((user) => {
+              setUserEmail(user.email || null);
+              window.location.hash = 'home';
+            })
+            .catch(() => {
+              window.location.hash = 'login?auth_error=google_failed';
+            });
+          return;
+        }
+        window.location.hash = 'login?auth_error=google_failed';
+        return;
+      }
+
       if (page === 'property' && param) {
         setSelectedPropertyId(param);
         setCurrentPage('property');
@@ -896,6 +918,22 @@ export default function App() {
                   />
                 </div>
 
+                {publishNotice && (
+                  <div
+                    role="status"
+                    className="mb-6 flex items-center justify-between gap-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-5 py-3.5 text-sm font-bold text-emerald-800 dark:text-emerald-300"
+                  >
+                    <span>{publishNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPublishNotice(null)}
+                      className="text-xs underline opacity-80 hover:opacity-100 cursor-pointer"
+                    >
+                      {isRtl ? 'إغلاق' : 'Dismiss'}
+                    </button>
+                  </div>
+                )}
+
                 {displayMode === 'projects' ? (
                   (() => {
                     if (filteredProperties.length === 0 && !loadingProps) {
@@ -1299,11 +1337,31 @@ export default function App() {
                 defaultYallaSahel={prefillSahel}
                 onAdd={async (prop) => {
                   try {
-                    await addDoc(collection(db, 'properties'), {
+                    const docRef = await addDoc(collection(db, 'properties'), {
                       ...prop,
                       authorUid: auth.currentUser?.uid || 'anonymous',
                     });
+                    setFilterCriteria(DEFAULT_PROPERTY_FILTER_CRITERIA);
+                    setDisplayMode('grid');
                     await refreshProperties();
+                    setProperties((prev) => {
+                      if (prev.some((item) => item.id === docRef.id)) return prev;
+                      return [
+                        {
+                          ...prop,
+                          id: docRef.id,
+                          authorUid: auth.currentUser?.uid || 'anonymous',
+                          listingState: prop.listingState || 'Live',
+                          verificationStatus: prop.verificationStatus || 'Pending',
+                        } as Property,
+                        ...prev,
+                      ];
+                    });
+                    setPublishNotice(
+                      isRtl
+                        ? 'تم نشر العقار بنجاح ✅ وأصبح ظاهراً الآن لجميع المستخدمين (حالته «لم تتم المراجعة» لحين فحص المستندات).'
+                        : 'Your property is published ✅ and is now visible to everyone (status: “Not reviewed” until reviewed).'
+                    );
                     handleNav('listings');
                   } catch (err) {
                     console.error('Error adding property to Neon DB:', err);
@@ -1316,7 +1374,14 @@ export default function App() {
                   props.forEach((p) => batch.set(doc(collection(db, 'properties')), { ...p, authorUid: uid }));
                   try {
                     await batch.commit();
+                    setFilterCriteria(DEFAULT_PROPERTY_FILTER_CRITERIA);
+                    setDisplayMode('grid');
                     await refreshProperties();
+                    setPublishNotice(
+                      isRtl
+                        ? `تم نشر ${props.length} وحدات بنجاح ✅ وأصبحت ظاهرة الآن لجميع المستخدمين.`
+                        : `Published ${props.length} units ✅ and they are now visible to everyone.`
+                    );
                     handleNav('listings');
                   } catch (err) {
                     console.error('Error adding project units to Neon DB:', err);

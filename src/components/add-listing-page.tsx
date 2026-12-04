@@ -188,8 +188,12 @@ const STORAGE_COMPRESSION = { maxSizeMB: 2.5, maxWidthOrHeight: 2560, useWebWork
 // A 360 photo is stretched around a whole sphere, so 2560px across leaves only
 // about seven pixels per degree — visibly soft. These get their own budget.
 const PANORAMA_COMPRESSION = { maxSizeMB: 6, maxWidthOrHeight: 5120, useWebWorker: true };
-// Only reachable when Neon Object Storage S3 is unavailable: smaller inline payload.
-const INLINE_IMAGE_COMPRESSION = { maxSizeMB: 0.08, maxWidthOrHeight: 800, useWebWorker: true };
+// Only reachable when Neon Object Storage S3 is unavailable: compact inline payload that stays well under Vercel's 4.5MB body cap.
+const INLINE_IMAGE_COMPRESSION = { maxSizeMB: 0.14, maxWidthOrHeight: 1080, useWebWorker: true };
+const MAX_INLINE_PAYLOAD_CHARS = 2_400_000;
+
+const inlinePayloadSize = (items: string[]) =>
+  items.reduce((sum, item) => sum + (isDataUrl(item) ? item.length : 0), 0);
 
 /** Compresses and stores an image, preferring Object Storage with an inline fallback. */
 const storeImage = async (file: File, options = STORAGE_COMPRESSION): Promise<string> => {
@@ -206,17 +210,22 @@ const storeImage = async (file: File, options = STORAGE_COMPRESSION): Promise<st
   return fileToDataUrl(compressed);
 };
 
-/** Stores a legal document (image or PDF) — Storage first, base64 fallback. */
+/** Stores a legal document (image or PDF) — Storage first, compact inline fallback. */
 const storeDocument = async (file: File): Promise<string> => {
   if (!storageUnavailable) {
     try { return await uploadToStorage(file, file.name); }
     catch (err) {
-      console.warn('Storage document upload failed — base64 fallback', err);
-      // A slow upload must not convince the rest of the session that Storage is
-      // gone — a PDF cannot survive the base64 path.
+      console.warn('Storage document upload failed — inline fallback', err);
       if (isMissingBucket(err)) storageUnavailable = true;
       else throw err;
     }
+  }
+  if (file.type.startsWith('image/')) {
+    const compressed = await imageCompression(file, INLINE_IMAGE_COMPRESSION);
+    return fileToDataUrl(compressed);
+  }
+  if (file.size > 1_200_000) {
+    throw new Error('Document exceeds 1.2MB inline fallback limit without Object Storage.');
   }
   return fileToDataUrl(file);
 };
@@ -628,10 +637,9 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       }
     }));
 
-    // Enforce the base64 cap *after* the parallel work, keeping the document small.
+    // Enforce both per-image count and aggregate inline JSON budget (< Vercel 4.5MB limit).
     let base64Count = images.filter(isDataUrl).length;
-    // Hard cap on total photos — the Firestore rule allows at most 20 and would
-    // otherwise reject the ENTIRE listing on save.
+    let inlineChars = inlinePayloadSize([...images, ...panoramas, ...legalDocs]);
     let total = images.length;
     const uploadedUrls: string[] = [];
     let failures = 0;
@@ -640,8 +648,12 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       if (!r.url) { failures++; continue; }
       if (total >= MAX_MEDIA_ITEMS) { skippedForSize++; continue; }
       if (isDataUrl(r.url)) {
-        if (base64Count >= FALLBACK_MAX_IMAGES) { skippedForSize++; continue; }
+        if (base64Count >= FALLBACK_MAX_IMAGES || inlineChars + r.url.length > MAX_INLINE_PAYLOAD_CHARS) {
+          skippedForSize++;
+          continue;
+        }
         base64Count++;
+        inlineChars += r.url.length;
       }
       total++;
       uploadedUrls.push(r.url);
@@ -685,17 +697,20 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       catch (err) { failures++; console.error('Panorama upload failed', err); }
       done++; setUploadProgress(5 + Math.round((done / files.length) * 90));
     }));
-    // Same base64 cap as images so panoramas can't silently blow the 1MB doc limit.
     let base64Count = [...images, ...panoramas].filter(isDataUrl).length;
-    // And the same hard 20-item cap the Firestore rule enforces on panoramas[].
+    let inlineChars = inlinePayloadSize([...images, ...panoramas, ...legalDocs]);
     let total = panoramas.length;
     const urls: string[] = [];
     let skippedForSize = 0;
     for (const url of results) {
       if (total >= MAX_MEDIA_ITEMS) { skippedForSize++; continue; }
       if (isDataUrl(url)) {
-        if (base64Count >= FALLBACK_MAX_IMAGES) { skippedForSize++; continue; }
+        if (base64Count >= FALLBACK_MAX_IMAGES || inlineChars + url.length > MAX_INLINE_PAYLOAD_CHARS) {
+          skippedForSize++;
+          continue;
+        }
         base64Count++;
+        inlineChars += url.length;
       }
       total++;
       urls.push(url);
@@ -933,9 +948,14 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       setPaymentPlans([]);
       setUnitVariants([]);
       setStep(1);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to publish property", err);
-      alert(isRtl ? 'فشل نشر العقار، حاول مرة أخرى.' : 'Failed to publish the property. Please try again.');
+      const detail = err?.message ? ` (${String(err.message).slice(0, 140)})` : '';
+      const msg = isRtl
+        ? `فشل نشر العقار، حاول مرة أخرى.${detail}`
+        : `Failed to publish the property. Please try again.${detail}`;
+      setErrorMsg(msg);
+      alert(msg);
     } finally {
       setSubmitting(false);
     }

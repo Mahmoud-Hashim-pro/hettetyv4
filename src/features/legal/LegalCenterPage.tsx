@@ -180,9 +180,35 @@ export const LegalCenterPage: React.FC<LegalCenterPageProps> = ({
       }
 
       const storagePath = `user_documents/${auth.currentUser.uid}/${Date.now()}_${fileToUpload.name}`;
-      const fileRef = ref(storage, storagePath);
-      const uploadResult = await uploadBytes(fileRef, fileToUpload);
-      const downloadUrl = await getDownloadURL(uploadResult.ref);
+      let downloadUrl = '';
+      try {
+        const fileRef = ref(storage, storagePath);
+        const uploadResult = await uploadBytes(fileRef, fileToUpload);
+        downloadUrl = await getDownloadURL(uploadResult.ref);
+      } catch (storageErr: any) {
+        if (fileToUpload.type.startsWith('image/')) {
+          const compact = await imageCompression(fileToUpload, {
+            maxSizeMB: 0.2,
+            maxWidthOrHeight: 1200,
+            useWebWorker: true,
+          });
+          downloadUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error || new Error('Failed to read image'));
+            reader.readAsDataURL(compact);
+          });
+        } else if (fileToUpload.size <= 1_200_000) {
+          downloadUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error || new Error('Failed to read document'));
+            reader.readAsDataURL(fileToUpload);
+          });
+        } else {
+          throw storageErr;
+        }
+      }
 
       // Uploading a file is not verifying it. The document starts unreviewed and
       // only an admin can move it on — never write status or accessStatus here.

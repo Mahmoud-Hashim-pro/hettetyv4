@@ -175,9 +175,19 @@ export const tourLabel = (kind: ReturnType<typeof tourKind>, isRtl: boolean) => 
   }
 };
 
-/** Extracts legacy Firebase Storage path from download URL if present (used during cleanup). */
+/** Extracts storage object path from a Neon Storage `/api/storage` URL or legacy Firebase URL. */
 export const storagePathFromUrl = (url?: string): string | null => {
-  if (!url || !url.startsWith('https://firebasestorage.googleapis.com/')) return null;
+  if (!url) return null;
+  if (url.includes('/api/storage')) {
+    try {
+      const parsed = new URL(url, 'http://localhost');
+      const p = parsed.searchParams.get('path');
+      if (p) return p.replace(/^\/+/, '');
+    } catch {
+      return null;
+    }
+  }
+  if (!url.startsWith('https://firebasestorage.googleapis.com/')) return null;
   const m = url.match(/\/o\/([^?]+)/);
   if (!m) return null;
   try {

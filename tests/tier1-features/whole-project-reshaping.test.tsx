@@ -35,10 +35,13 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
     expect(window.location.hash).toBe('#listings');
   });
 
-  it('AuthForm renders split-pane luxury layout, password toggle, zero Google OAuth button, and zero Firebase UI strings', async () => {
+  it('AuthForm renders split-pane luxury layout, password toggle, Google OAuth button, and zero Firebase UI strings', async () => {
     vi.spyOn(firebase, 'signInWithEmailAndPassword').mockRejectedValueOnce(
       Object.assign(new Error('operation not allowed'), { code: 'auth/operation-not-allowed' })
     );
+    const googleSpy = vi
+      .spyOn(firebase, 'startGoogleSignIn')
+      .mockResolvedValueOnce(undefined as any);
     const onSwitch = vi.fn();
     const onSubmit = vi.fn();
 
@@ -52,7 +55,8 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
       />
     );
 
-    expect(screen.queryByRole('button', { name: /google|جوجل/i })).not.toBeInTheDocument();
+    const googleBtn = screen.getByRole('button', { name: TRANSLATIONS.en.auth_google });
+    expect(googleBtn).toBeInTheDocument();
 
     const emailInput = screen.getByLabelText(TRANSLATIONS.en.auth_email);
     const passInput = screen.getByLabelText(TRANSLATIONS.en.auth_pass);
@@ -69,6 +73,9 @@ describe('Tier 1 — Whole-Project Reshaping & Clean Architecture Suite', () => 
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).not.toMatch(/firebase/i);
+
+    fireEvent.click(googleBtn);
+    await waitFor(() => expect(googleSpy).toHaveBeenCalledWith('login'));
   });
 
   it('ContactPage validates inputs, persists to Neon contact_messages, and renders dark-mode ready card', async () => {

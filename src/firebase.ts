@@ -311,9 +311,10 @@ export async function signInWithEmailAndPassword(
 export async function createUserWithEmailAndPassword(
   _authInstance: unknown,
   email: string,
-  password: string
+  password: string,
+  displayName?: string
 ): Promise<NeonUserCredential> {
-  const { user } = await neonAuthRepository.register(email, password);
+  const { user } = await neonAuthRepository.register(email, password, displayName);
   const firebaseUser = toFirebaseUser({
     id: user.id,
     uid: user.uid || user.id,
@@ -334,6 +335,30 @@ export async function createUserWithEmailAndPassword(
     providerId: 'password',
     operationType: 'signIn',
   };
+}
+
+export async function startGoogleSignIn(mode: 'login' | 'register' = 'login'): Promise<string> {
+  return neonAuthRepository.startGoogleSignIn(mode);
+}
+
+export async function completeSessionFromToken(token: string): Promise<NeonFirebaseUser> {
+  const user = await neonAuthRepository.completeSessionFromToken(token);
+  const firebaseUser = toFirebaseUser({
+    id: user.id,
+    uid: user.uid || user.id,
+    email: user.email,
+    name: user.name,
+    displayName: user.name,
+    role: user.role,
+    kycStatus: user.kycStatus,
+    isSuspended: user.isSuspended,
+    avatarUrl: user.avatarUrl,
+    photoURL: user.avatarUrl || null,
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt,
+  })!;
+  currentUserState = firebaseUser;
+  return firebaseUser;
 }
 
 export async function signOut(_authInstance?: unknown): Promise<void> {
@@ -644,6 +669,7 @@ export async function uploadBytes(
 ): Promise<NeonUploadResult> {
   const uploaded = await neonClient.uploadFile(storageRef.fullPath, data, {
     contentType: metadata?.contentType,
+    allowLocalFallback: false,
   });
   return {
     ref: storageRef,

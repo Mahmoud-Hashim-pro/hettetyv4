@@ -40,6 +40,17 @@ function apiDevServer(): Plugin {
               res.end(JSON.stringify(payload));
               return shim;
             },
+            redirect(codeOrUrl: number | string, maybeUrl?: string) {
+              if (typeof codeOrUrl === 'number' && maybeUrl) {
+                res.statusCode = codeOrUrl;
+                res.setHeader('Location', maybeUrl);
+              } else {
+                res.statusCode = 302;
+                res.setHeader('Location', String(codeOrUrl));
+              }
+              res.end();
+              return shim;
+            },
             setHeader(k: string, v: string) { res.setHeader(k, v); return shim; },
             end(body?: string) { res.end(body); return shim; },
           };

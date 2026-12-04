@@ -453,6 +453,71 @@ export class NeonAuthRepository implements IUserRepository {
     return { user: userRecord, token };
   }
 
+  async startGoogleSignIn(mode: 'login' | 'register' = 'login'): Promise<string> {
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://hettety.vercel.app';
+
+    const params = new URLSearchParams({
+      action: 'google-start',
+      format: 'json',
+      mode,
+      origin,
+    });
+
+    const outcome = await this.client.requestJson<{
+      configured?: boolean;
+      authUrl?: string;
+      error?: string;
+      redirectUri?: string;
+    }>(`/api/auth?${params.toString()}`, {
+      method: 'GET',
+      allowFallbackOnUnavailable: false,
+      timeoutMs: 12_000,
+    });
+
+    if (outcome.ok && outcome.data?.configured && outcome.data.authUrl) {
+      return outcome.data.authUrl;
+    }
+
+    throw new NeonAuthError(
+      'auth/operation-not-allowed',
+      'Google OAuth is not configured on this server yet (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET missing).',
+      503
+    );
+  }
+
+  async completeSessionFromToken(token: string): Promise<UserAccountRecord> {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) {
+      throw new NeonAuthError('auth/invalid-credential', 'Missing authentication token.', 401);
+    }
+
+    const outcome = await this.client.requestJson<Record<string, unknown>>(
+      '/api/auth?action=me',
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${cleanToken}` },
+        allowFallbackOnUnavailable: false,
+        timeoutMs: 15_000,
+      }
+    );
+
+    if (!outcome.ok || !outcome.data) {
+      throw new NeonAuthError('auth/invalid-credential', 'Failed to validate Google session.', 401);
+    }
+
+    const rawUser = (outcome.data.user || outcome.data.data || outcome.data) as Record<string, unknown>;
+    const userRecord = toUserAccountRecord(rawUser);
+    if (userRecord.isSuspended) {
+      throw new NeonAuthError('auth/user-disabled', 'This account has been suspended.', 403);
+    }
+
+    this.client.setAuthSession(cleanToken, toStoredUser(userRecord));
+    return userRecord;
+  }
+
   async signOut(): Promise<void> {
     const token = this.client.getAuthToken();
     if (token && !token.startsWith('local_fallback_')) {

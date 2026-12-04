@@ -20,7 +20,8 @@ export const NEON_LOCAL_TABLE_PREFIX = 'hettety_neon_local_';
 const NEON_LOCAL_FILES_KEY = 'hettety_neon_local_files';
 
 const SAFE_COLLECTION_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
-const DEFAULT_HTTP_TIMEOUT_MS = 12_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 18_000;
+const DEFAULT_WRITE_TIMEOUT_MS = 35_000;
 const FALLBACK_RETRY_COOLDOWN_MS = 30_000;
 const MAX_INLINE_DATA_URL_BYTES = 1_500_000; // 1.5 MB safe cap for localStorage persistence
 const MAX_DIRECT_UPLOAD_BYTES = 3_500_000; // Stay under Vercel's ~4.5 MB payload ceiling
@@ -507,6 +508,14 @@ export class NeonClient {
     this.backendMode = 'neon_postgres';
   }
 
+  private isLiveDeployedOrigin(): boolean {
+    if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') return false;
+    if (typeof import.meta !== 'undefined' && (import.meta as any).env?.MODE === 'test') return false;
+    if (typeof window === 'undefined' || !window.location?.hostname) return false;
+    const host = window.location.hostname.toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1';
+  }
+
   async requestJson<T = Record<string, unknown>>(
     path: string,
     init: {
@@ -518,14 +527,17 @@ export class NeonClient {
       treatJson404AsNotFound?: boolean;
     } = {}
   ): Promise<HttpOutcome<T>> {
+    const method = init.method ?? 'GET';
+    const isMutation = method !== 'GET';
     const {
-      method = 'GET',
       body,
       headers = {},
-      timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+      timeoutMs = isMutation ? DEFAULT_WRITE_TIMEOUT_MS : DEFAULT_HTTP_TIMEOUT_MS,
       allowFallbackOnUnavailable = true,
       treatJson404AsNotFound = false,
     } = init;
+    // Never silently pretend a write succeeded in localStorage on a live deployed site!
+    const effectiveFallback = this.isLiveDeployedOrigin() && isMutation ? false : allowFallbackOnUnavailable;
 
     if (typeof fetch !== 'function') {
       this.markFallbackActive();
@@ -541,6 +553,7 @@ export class NeonClient {
         method,
         headers: this.buildHeaders(headers),
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        ...(method === 'GET' ? { cache: 'no-store' as RequestCache } : {}),
         signal: controller?.signal,
       });
 
@@ -555,7 +568,7 @@ export class NeonClient {
         (res.status === 404 && !isJson) ||
         (res.ok && !isJson && res.status !== 204)
       ) {
-        if (allowFallbackOnUnavailable) {
+        if (effectiveFallback) {
           this.markFallbackActive();
           return {
             ok: false,
@@ -563,7 +576,12 @@ export class NeonClient {
             reason: `API ${path} unavailable (HTTP ${res.status}, content-type: ${contentType || 'none'})`,
           };
         }
-        throw new NeonApiError(`Backend service unavailable (${res.status})`, res.status, 'neon/unavailable', true);
+        let errDetail = `Backend service unavailable (${res.status})`;
+        if (isJson) {
+          const parsedErr = await res.json().catch(() => ({}));
+          if (parsedErr?.error) errDetail = String(parsedErr.error);
+        }
+        throw new NeonApiError(errDetail, res.status, 'neon/unavailable', true);
       }
 
       if (res.status === 204) {
@@ -581,7 +599,7 @@ export class NeonClient {
         return { ok: false, unavailable: false, notFound: true };
       }
 
-      if (res.status === 404 && allowFallbackOnUnavailable) {
+      if (res.status === 404 && effectiveFallback) {
         const msg = String(parsed?.error || parsed?.message || '').toLowerCase();
         if (!msg || msg.includes('route') || msg.includes('endpoint')) {
           this.markFallbackActive();
@@ -590,12 +608,12 @@ export class NeonClient {
       }
 
       if (!res.ok) {
-        // Explicit 500 caused by missing DATABASE_URL should also degrade gracefully in preview
+        // Explicit 500 caused by missing DATABASE_URL should degrade gracefully only in local preview/test
         const errMsg = String(parsed?.error || parsed?.message || `Request failed (${res.status})`);
         const isDbConfigMissing =
           res.status >= 500 &&
           /database_url|neon.*not configured|connection refused|econnrefused|enotfound/i.test(errMsg);
-        if (isDbConfigMissing && allowFallbackOnUnavailable) {
+        if (isDbConfigMissing && effectiveFallback) {
           this.markFallbackActive();
           return { ok: false, unavailable: true, reason: errMsg };
         }
@@ -608,7 +626,7 @@ export class NeonClient {
       return { ok: true, data: parsed as T, status: res.status };
     } catch (err: any) {
       if (err instanceof NeonApiError) throw err;
-      if (allowFallbackOnUnavailable) {
+      if (effectiveFallback) {
         this.markFallbackActive();
         return {
           ok: false,
@@ -1054,19 +1072,20 @@ export class NeonClient {
   async uploadFile(
     path: string,
     file: Blob | File | Uint8Array | ArrayBuffer,
-    metadata?: { contentType?: string }
+    metadata?: { contentType?: string; allowLocalFallback?: boolean }
   ): Promise<NeonUploadResult> {
     const safePath = sanitizeStoragePath(path);
     const contentType =
       metadata?.contentType ||
       (file instanceof Blob && file.type ? file.type : 'application/octet-stream');
     const blob = toBlob(file, contentType);
+    const allowLocalFallback = metadata?.allowLocalFallback !== false;
 
-    // 1. Attempt Native Neon Object Storage (S3 presigned PUT -> supports unlimited large photos & 3D SPZ/GLB!)
+    // 1. Attempt Native Neon Object Storage (presigned PUT, or server-proxied /api/storage upload if bucket CORS blocks browser PUT)
     if (this.directUploadSupported !== false && typeof fetch === 'function') {
       try {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 18_000) : null;
         try {
           const presignRes = await fetch(`${this.baseUrl}/api/storage?action=presign-upload`, {
             method: 'POST',
@@ -1083,12 +1102,20 @@ export class NeonClient {
           if (presignRes.ok && resType.includes('application/json')) {
             const payload = await presignRes.json().catch(() => ({}));
             if (typeof payload?.uploadUrl === 'string' && payload.uploadUrl.trim()) {
-              const putRes = await fetch(payload.uploadUrl, {
-                method: 'PUT',
-                headers: { 'Content-Type': contentType },
-                body: blob,
-              });
-              if (putRes.ok) {
+              let directOk = false;
+              try {
+                const putRes = await fetch(payload.uploadUrl, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': contentType },
+                  body: blob,
+                });
+                directOk = putRes.ok;
+              } catch {
+                // Direct S3 PUT can fail if bucket CORS headers are not enabled yet -> try server-proxied upload below.
+                directOk = false;
+              }
+
+              if (directOk) {
                 const remoteUrl = payload.downloadUrl || payload.url || payload.uploadUrl.split('?')[0];
                 this.directUploadSupported = true;
                 const map = this.readLocalFilesMap();
@@ -1102,6 +1129,38 @@ export class NeonClient {
                   storageBackend: 'remote_api',
                 };
               }
+
+              // Fallback to CORS-free server-proxied upload when file <= 3.5 MB
+              if (blob.size <= MAX_DIRECT_UPLOAD_BYTES) {
+                const dataUrl = await blobToDataUrl(blob);
+                const proxyRes = await fetch(`${this.baseUrl}/api/storage?action=upload`, {
+                  method: 'POST',
+                  headers: this.buildHeaders(),
+                  body: JSON.stringify({
+                    action: 'upload',
+                    path: safePath,
+                    contentType,
+                    dataBase64: dataUrl,
+                  }),
+                });
+                if (proxyRes.ok) {
+                  const proxyJson = await proxyRes.json().catch(() => ({}));
+                  const remoteUrl = proxyJson.url || proxyJson.downloadUrl;
+                  if (typeof remoteUrl === 'string' && remoteUrl.trim()) {
+                    this.directUploadSupported = true;
+                    const map = this.readLocalFilesMap();
+                    map[safePath] = remoteUrl;
+                    this.writeLocalFilesMap(map);
+                    return {
+                      path: proxyJson.storagePath || safePath,
+                      url: remoteUrl,
+                      size: blob.size,
+                      contentType,
+                      storageBackend: 'remote_api',
+                    };
+                  }
+                }
+              }
             }
           } else if (presignRes.status === 400 || presignRes.status === 404 || presignRes.status === 405 || presignRes.status === 503) {
             this.directUploadSupported = false;
@@ -1114,7 +1173,15 @@ export class NeonClient {
       }
     }
 
-    // Local preview / zero-SDK fallback: inline Data URL for small files, Object URL for larger blobs
+    if (!allowLocalFallback) {
+      throw new NeonApiError(
+        'Neon Object Storage is not configured or unavailable for direct upload.',
+        503,
+        'storage/not-configured'
+      );
+    }
+
+    // Local preview / zero-SDK fallback: inline Data URL only for compact files (NEVER emit ephemeral blob: URLs)
     if (blob.size <= MAX_INLINE_DATA_URL_BYTES) {
       const dataUrl = await blobToDataUrl(blob);
       const map = this.readLocalFilesMap();
@@ -1130,19 +1197,11 @@ export class NeonClient {
       };
     }
 
-    const objectUrl =
-      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-        ? URL.createObjectURL(blob)
-        : await blobToDataUrl(blob);
-
-    memoryObjectUrls.set(safePath, objectUrl);
-    return {
-      path: safePath,
-      url: objectUrl,
-      size: blob.size,
-      contentType,
-      storageBackend: 'local_object_url',
-    };
+    throw new NeonApiError(
+      'File exceeds inline fallback limit without Object Storage configured.',
+      413,
+      'storage/too-large-without-object-storage'
+    );
   }
 
   async getFileUrl(path: string): Promise<string> {

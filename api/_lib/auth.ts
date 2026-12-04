@@ -334,3 +334,77 @@ export function getClientIp(req: any): string {
     '127.0.0.1';
   return Array.isArray(raw) ? String(raw[0] || '127.0.0.1') : String(raw || '127.0.0.1');
 }
+
+// ----------------------------------------------------------------------------
+// Google OAuth 2.0 State Signing & Env Helpers
+// ----------------------------------------------------------------------------
+
+export function getGoogleClientId(): string {
+  return (process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || '').trim();
+}
+
+export function getGoogleClientSecret(): string {
+  return (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+}
+
+export function isGoogleOAuthConfigured(): boolean {
+  return Boolean(getGoogleClientId() && getGoogleClientSecret());
+}
+
+export interface OAuthStatePayload {
+  nonce: string;
+  mode: 'login' | 'register';
+  origin: string;
+  exp: number;
+}
+
+export function signOAuthState(
+  payload: Omit<OAuthStatePayload, 'nonce' | 'exp'>,
+  ttlSeconds = 600
+): string {
+  const stateObj: OAuthStatePayload = {
+    nonce: crypto.randomBytes(12).toString('hex'),
+    mode: payload.mode === 'register' ? 'register' : 'login',
+    origin: payload.origin,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const bodyB64 = base64UrlEncode(JSON.stringify(stateObj));
+  const sig = crypto.createHmac('sha256', getJwtSecret()).update(`oauth:${bodyB64}`).digest();
+  return `${bodyB64}.${base64UrlEncode(sig)}`;
+}
+
+export function verifyOAuthState(stateToken: string): OAuthStatePayload | null {
+  if (!stateToken || typeof stateToken !== 'string') return null;
+  const dot = stateToken.indexOf('.');
+  if (dot <= 0) return null;
+  const bodyB64 = stateToken.slice(0, dot);
+  const sigB64 = stateToken.slice(dot + 1);
+  if (!bodyB64 || !sigB64) return null;
+
+  try {
+    const expectedSig = crypto.createHmac('sha256', getJwtSecret()).update(`oauth:${bodyB64}`).digest();
+    const actualSig = base64UrlDecode(sigB64);
+    if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+      return null;
+    }
+    const parsed = JSON.parse(base64UrlDecode(bodyB64).toString('utf8')) as Partial<OAuthStatePayload>;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      !parsed ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= nowSec ||
+      typeof parsed.origin !== 'string' ||
+      !parsed.origin.startsWith('http')
+    ) {
+      return null;
+    }
+    return {
+      nonce: String(parsed.nonce || ''),
+      mode: parsed.mode === 'register' ? 'register' : 'login',
+      origin: parsed.origin,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}

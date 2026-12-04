@@ -70,6 +70,8 @@ vi.mock('../src/firebase', () => {
     storage: {},
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
+    startGoogleSignIn: vi.fn(),
+    completeSessionFromToken: vi.fn(),
     signOut: vi.fn(),
     onAuthStateChanged: vi.fn((auth, cb) => {
       cb(null);

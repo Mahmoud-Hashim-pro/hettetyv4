@@ -719,10 +719,17 @@ function generateLocalAdvisoryFallback({
 function buildSystemInstruction(
   profile: AdvisorFinancialProfile,
   properties: Property[],
-  userName?: string | null
+  userName?: string | null,
+  isRtl = false
 ): string {
   return `You are HETTETY Smart Real Estate Advisor (المستشار العقاري الرسمي لمنصة حِتّتي).
 You are a senior, unbiased real estate consultant specialized in the Egyptian real estate market.
+
+## Language Rule (STRICT):
+- ALWAYS match the exact language of the user's latest message:
+  - If the user writes in English, reply ONLY in clear, natural English (do NOT switch to Arabic).
+  - If the user writes in Arabic (or Franco-Arabic), reply in clear Egyptian/Modern Standard Arabic.
+- Default UI language when the message language is ambiguous: ${isRtl ? 'Arabic' : 'English'}.
 
 ## Core Role & Principles:
 1. Pure, Unbiased Real Estate Consulting:
@@ -864,8 +871,8 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
 
   // Update systemInstruction ref cleanly WITHOUT resetting or wiping chat history
   useEffect(() => {
-    systemInstructionRef.current = buildSystemInstruction(profile, properties, userName);
-  }, [profile, properties, userName]);
+    systemInstructionRef.current = buildSystemInstruction(profile, properties, userName, isRtl);
+  }, [profile, properties, userName, isRtl]);
 
   // Live non-blocking health probe against /api/ai?health=1 (gracefully ignored in tests/offline)
   useEffect(() => {
@@ -1495,17 +1502,68 @@ Disclaimer: Provided by HETTETY Smart Real Estate Advisor for property selection
                         </div>
                       )}
 
-                      <p className="whitespace-pre-wrap">
-                        {m.text.split(/(\*\*[^*]+\*\*)/g).map((segment, segIdx) =>
-                          segment.startsWith('**') && segment.endsWith('**') && segment.length > 4 ? (
-                            <strong key={segIdx} className="font-extrabold">
-                              {segment.slice(2, -2)}
-                            </strong>
-                          ) : (
-                            <React.Fragment key={segIdx}>{segment}</React.Fragment>
-                          )
-                        )}
-                      </p>
+                      <div dir="auto" className="space-y-1.5 leading-relaxed">
+                        {m.text.split(/\r?\n/).map((rawLine, lineIdx) => {
+                          const line = rawLine.trimEnd();
+                          if (!line.trim()) {
+                            return <div key={lineIdx} className="h-1.5" aria-hidden="true" />;
+                          }
+                          if (/^-{3,}$/.test(line.trim()) || /^\*{3,}$/.test(line.trim())) {
+                            return (
+                              <hr
+                                key={lineIdx}
+                                className={`my-2 ${
+                                  m.role === 'user'
+                                    ? 'border-white/25'
+                                    : 'border-slate-200/80 dark:border-slate-700/80'
+                                }`}
+                              />
+                            );
+                          }
+                          const renderInline = (content: string) =>
+                            content.split(/(\*\*[^*]+\*\*)/g).map((segment, segIdx) =>
+                              segment.startsWith('**') && segment.endsWith('**') && segment.length > 4 ? (
+                                <strong key={segIdx} className="font-extrabold">
+                                  {segment.slice(2, -2)}
+                                </strong>
+                              ) : (
+                                <React.Fragment key={segIdx}>{segment}</React.Fragment>
+                              )
+                            );
+                          const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+                          if (headingMatch) {
+                            return (
+                              <div
+                                key={lineIdx}
+                                className={`font-extrabold text-[15px] pt-1.5 ${
+                                  m.role === 'user' ? 'text-white' : 'text-brand-900 dark:text-white'
+                                }`}
+                              >
+                                {renderInline(headingMatch[2])}
+                              </div>
+                            );
+                          }
+                          const bulletMatch = line.match(/^\s*(?:[-*•])\s+(.+)$/);
+                          if (bulletMatch) {
+                            return (
+                              <div key={lineIdx} className="flex items-start gap-2 ps-1">
+                                <span
+                                  className={`mt-2 w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    m.role === 'user' ? 'bg-white/80' : 'bg-accent-500'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span className="flex-1">{renderInline(bulletMatch[1])}</span>
+                              </div>
+                            );
+                          }
+                          return (
+                            <p key={lineIdx} className="whitespace-pre-wrap">
+                              {renderInline(line)}
+                            </p>
+                          );
+                        })}
+                      </div>
 
                       {/* Interactive Property Quick-Cards when matched */}
                       {matchedProps.length > 0 && (

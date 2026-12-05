@@ -1514,28 +1514,33 @@ export default function App() {
             )}
           </main>
 
-          {/* Reshaped Sticky Property Comparison Bar & Side-by-Side Modal */}
-          <PropertyComparisonDrawer
-            properties={compareIds.map((id) => properties.find((p) => p.id === id)).filter(Boolean) as Property[]}
-            isOpen={showCompare}
-            onOpen={() => setShowCompare(true)}
-            onClose={() => setShowCompare(false)}
-            onRemove={toggleCompare}
-            onClearAll={() => {
-              setCompareIds([]);
-              setShowCompare(false);
-            }}
-            onSelectProperty={(id) => {
-              setShowCompare(false);
-              openProperty(id);
-            }}
-            onView3D={(id) => {
-              setShowCompare(false);
-              open3D(id);
-            }}
-            isRtl={isRtl}
-            t={t}
-          />
+          {/* Reshaped Sticky Property Comparison Bar & Side-by-Side Modal (hidden on chat/forms so it never overlaps inputs) */}
+          {(showCompare ||
+            ['home', 'listings', 'property', 'project', 'yalla-sahel', '3d-experience'].includes(
+              currentPage
+            )) && (
+            <PropertyComparisonDrawer
+              properties={compareIds.map((id) => properties.find((p) => p.id === id)).filter(Boolean) as Property[]}
+              isOpen={showCompare}
+              onOpen={() => setShowCompare(true)}
+              onClose={() => setShowCompare(false)}
+              onRemove={toggleCompare}
+              onClearAll={() => {
+                setCompareIds([]);
+                setShowCompare(false);
+              }}
+              onSelectProperty={(id) => {
+                setShowCompare(false);
+                openProperty(id);
+              }}
+              onView3D={(id) => {
+                setShowCompare(false);
+                open3D(id);
+              }}
+              isRtl={isRtl}
+              t={t}
+            />
+          )}
 
           <CookieConsent t={t} isRtl={isRtl} onNavigateToLegal={handleNav} />
 

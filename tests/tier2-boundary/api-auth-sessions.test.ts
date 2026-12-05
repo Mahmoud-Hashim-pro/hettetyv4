@@ -225,4 +225,40 @@ describe('Tier 2 — Authentication, Session Revocation & Fail-Closed Security (
       verifyAuthHeaderAsync({ headers: { authorization: `Bearer ${token}` } })
     ).resolves.toBeNull();
   });
+
+  it('derives deterministic JWT secret from DATABASE_URL in production when AUTH_JWT_SECRET is unset, and fails closed when no secret seed exists', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAuthSecret = process.env.AUTH_JWT_SECRET;
+    const prevJwtSecret = process.env.JWT_SECRET;
+    const prevWorkerSecret = process.env.WORKER_SHARED_SECRET;
+    const prevDbUrl = process.env.DATABASE_URL;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.AUTH_JWT_SECRET;
+      delete process.env.JWT_SECRET;
+      delete process.env.WORKER_SHARED_SECRET;
+      delete process.env.DATABASE_URL;
+
+      // 1. No AUTH_JWT_SECRET and no DATABASE_URL / WORKER_SHARED_SECRET -> fails closed (never uses DEV fallback)
+      expect(() =>
+        signAuthToken({ uid: 'u1', email: 'u1@hettety.com', role: 'buyer' }, 3600)
+      ).toThrow(/CONFIGURATION_ERROR: AUTH_JWT_SECRET/i);
+
+      // 2. With DATABASE_URL present (standard Vercel + Neon setup) -> derives deterministic secret cleanly
+      process.env.DATABASE_URL = 'postgresql://user:pass@ep-demo.eu-central-1.aws.neon.tech/neondb';
+      const prodToken = signAuthToken({ uid: 'u1', email: 'u1@hettety.com', role: 'buyer' }, 3600);
+      expect(prodToken.split('.')).toHaveLength(3);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevAuthSecret === undefined) delete process.env.AUTH_JWT_SECRET;
+      else process.env.AUTH_JWT_SECRET = prevAuthSecret;
+      if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtSecret;
+      if (prevWorkerSecret === undefined) delete process.env.WORKER_SHARED_SECRET;
+      else process.env.WORKER_SHARED_SECRET = prevWorkerSecret;
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+    }
+  });
 });

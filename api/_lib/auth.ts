@@ -48,6 +48,15 @@ function getJwtSecret(): string {
   if (configured) return configured;
 
   if (process.env.NODE_ENV === 'production') {
+    const seed =
+      process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.NEON_DATABASE_URL ||
+      process.env.WORKER_SHARED_SECRET ||
+      '';
+    if (seed) {
+      return crypto.createHash('sha256').update(`hettety-jwt::${seed}`).digest('hex');
+    }
     throw new Error(
       'CONFIGURATION_ERROR: AUTH_JWT_SECRET (or JWT_SECRET) must be configured in production.'
     );

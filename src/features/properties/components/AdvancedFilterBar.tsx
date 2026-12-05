@@ -336,7 +336,7 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
         {/* Primary Filter Row — IMPORTANT: Property Type select MUST remain the first combobox */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-stretch">
           {/* Search Input + AI Search Trigger */}
-          <div className="sm:col-span-2 lg:col-span-4 flex gap-2 min-w-0">
+          <div className="sm:col-span-2 lg:col-span-3 flex gap-2 min-w-0">
             <div className="relative flex-1 min-w-0">
               <Search
                 size={16}
@@ -467,20 +467,20 @@ export const AdvancedFilterBar: React.FC<AdvancedFilterBarProps> = ({
           </div>
 
           {/* Expandable Advanced Filters Toggle */}
-          <div className="lg:col-span-2">
+          <div className="lg:col-span-3">
             <button
               type="button"
               onClick={() => setIsExpanded((prev) => !prev)}
               aria-expanded={isExpanded}
               aria-controls="advanced-filters-panel"
-              className={`w-full h-11 px-3.5 rounded-xl border font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500 ${
+              className={`w-full h-11 px-3 rounded-xl border font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-500 ${
                 isExpanded || advancedActiveCount > 0
                   ? 'bg-brand-600 text-white border-brand-600 shadow-md shadow-brand-600/20'
                   : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-400'
               }`}
             >
-              <SlidersHorizontal size={15} aria-hidden="true" />
-              <span className="truncate">{isRtl ? 'فلاتر متقدمة' : 'Advanced Filters'}</span>
+              <SlidersHorizontal size={15} className="shrink-0" aria-hidden="true" />
+              <span className="whitespace-nowrap">{isRtl ? 'فلاتر متقدمة' : 'Advanced Filters'}</span>
               {advancedActiveCount > 0 && (
                 <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-accent-500 text-white text-[10px] font-black">
                   {advancedActiveCount}

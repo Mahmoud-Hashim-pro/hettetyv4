@@ -223,7 +223,7 @@ const EGYPT_CORRIDORS: CorridorItem[] = [
   },
   {
     id: 'maadi-zamalek',
-    query: 'Maadi',
+    query: 'Maadi & Zamalek',
     nameEn: 'Maadi & Zamalek',
     nameAr: 'المعادي والزمالك',
     tagEn: 'Heritage & Nile Living',

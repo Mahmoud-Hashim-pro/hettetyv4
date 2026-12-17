@@ -4,6 +4,11 @@ import {
 } from 'lucide-react';
 import imageCompression from 'browser-image-compression';
 import { generateContentResilient, aiErrorMessage } from '../ai';
+import {
+  extractJsonFromAiText,
+  mergeBrochureExtractions,
+  parseBrochureNumber,
+} from '../lib/brochureParser';
 import { storage, ref, uploadBytes, getDownloadURL, deleteObject, auth } from '../firebase';
 import { Property, ThreeDTourAsset, TourRoomWaypoint } from '../types';
 import { CaptureWizard } from '../features/reconstruction/CaptureWizard';
@@ -282,6 +287,16 @@ export const AddListingPage = ({ onAdd, onAddMany, onUpdate, mode = 'create', in
   const [extractingOCR, setExtractingOCR] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importNote, setImportNote] = useState('');
+  const [importSummary, setImportSummary] = useState<{
+    pagesRead: number;
+    totalPages: number;
+    batches: number;
+    unitCount: number;
+    planCount: number;
+    amenityCount: number;
+    warning?: string;
+  } | null>(null);
+  const [extraBrochureFields, setExtraBrochureFields] = useState<Record<string, unknown>>({});
   const [errorMsg, setErrorMsg] = useState('');
 
   // The four fields the property can't be saved without (Firestore rules also
@@ -326,160 +341,326 @@ export const AddListingPage = ({ onAdd, onAddMany, onUpdate, mode = 'create', in
     }
   };
 
-  // AI brochure import: read a project PDF/flyer and auto-fill the form.
+  // AI brochure import: thoroughly read a project PDF (all pages up to 18 in safe
+  // batches + full-document text digest) or flyer image and auto-fill the form.
   const handleBrochureImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setImporting(true);
+    setImportSummary(null);
     let staged: { url: string; discard: () => Promise<void> } | null = null;
     try {
-      // A PDF is read locally and reduced to the pages that carry unit data. On a
-      // real 237-page catalogue that is 12 pages and about 1.3MB, from 39MB — so
-      // size stops being the constraint, and the extraction stops competing with
-      // 225 pages of brand story. Rendering the pages also avoids Arabic text
-      // layers, which return digits out of order.
-      let fileParts: Record<string, unknown>[];
-      if (file.type === 'application/pdf') {
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+      let batches: { parts: Record<string, unknown>[]; pageNumbers: number[] }[] = [];
+      let totalPages = 1;
+      let totalRendered = 1;
+      let fullTextDigest = '';
+
+      if (isPdf) {
+        setImportNote(
+          isRtl
+            ? 'جاري فحص كل صفحات ملف الـ PDF وتجهيزها بدقة عالية...'
+            : 'Scanning all PDF pages and preparing high-resolution images...'
+        );
         const { pickBrochurePages } = await import('../lib/brochurePages');
-        const picked = await pickBrochurePages(file);
+        const picked = await pickBrochurePages(file, 18);
         if (!picked.images.length) {
           alert(isRtl ? 'مقدرناش نقرا الـ PDF ده.' : 'That PDF could not be read.');
-          setImporting(false);
           return;
         }
-        setImportNote(isRtl
-          ? `بنقرا ${picked.images.length} صفحة من ${picked.totalPages} — الصفحات اللي فيها الوحدات والمساحات.`
-          : `Reading ${picked.images.length} of ${picked.totalPages} pages — the ones with units and areas.`);
-        fileParts = picked.images.map(dataUrl => ({
-          inlineData: { data: dataUrl.split(',')[1], mimeType: 'image/jpeg' },
+        totalPages = picked.totalPages;
+        totalRendered = picked.images.length;
+        fullTextDigest = picked.fullTextDigest || '';
+        const sourceBatches = picked.batches?.length
+          ? picked.batches
+          : [{ images: picked.images, pageNumbers: picked.pageNumbers, approxBytes: picked.approxBytes }];
+        batches = sourceBatches.map((b) => ({
+          pageNumbers: b.pageNumbers,
+          parts: b.images.map((dataUrl) => ({
+            inlineData: { data: dataUrl.split(',')[1], mimeType: 'image/jpeg' },
+          })),
         }));
       } else {
+        setImportNote(isRtl ? 'جاري تجهيز الصورة للقراءة...' : 'Preparing flyer image for reading...');
         const fitted = await fitForAI(file);
         if ('tooBig' in fitted) {
           staged = await stageForAI(file);
-          fileParts = [{ fileUrl: { url: staged.url, mimeType: file.type } }];
+          batches = [{ pageNumbers: [1], parts: [{ fileUrl: { url: staged.url, mimeType: file.type } }] }];
         } else {
           const base64 = (await fileToDataUrl(fitted.file)).split(',')[1];
-          fileParts = [{ inlineData: { data: base64, mimeType: fitted.file.type } }];
+          batches = [{ pageNumbers: [1], parts: [{ inlineData: { data: base64, mimeType: fitted.file.type } }] }];
         }
       }
-      const prompt = `You are a real-estate data extractor. Read this property brochure/flyer (it may be Arabic, English or Franco) and extract ONE listing as JSON.
-If it lists multiple unit types, pick the entry/smallest unit as the base, and summarise ALL unit types (with their areas, starting prices and payment plans) inside "description".
-Return ONLY valid JSON (no markdown), omitting any key you can't find:
-{
- "title": string,
+
+      const schemaInstructions = `{
+ "title": string (concise project or unit title, e.g. "Hyde Park Central"),
  "propertyType": one of ["Apartment","Villa","Duplex","Penthouse","Studio","Townhouse","Chalet","Office","Retail","Land"],
- "price": number (starting price, digits only),
+ "status": "For Sale" or "For Rent",
+ "price": number (starting price in full numeric digits, e.g. 12500000 — convert "12.5M" -> 12500000; NEVER invent),
  "currency": "EGP" or "USD",
- "area": number (m², smallest if a range),
- "areaTo": number (largest m² if a range),
+ "pricePeriod": one of ["total","night","week","month"] ("total" for sale, "night"/"week"/"month" for rental),
+ "area": number (m² BUA, smallest if a range),
+ "areaTo": number (m² BUA, largest if a range),
+ "gardenArea": number (m² garden/land if shown),
+ "roofArea": number (m² roof/terrace if shown),
  "bedrooms": number,
  "bathrooms": number,
- "location": string (area/city),
- "compound": string (project name),
- "developer": string,
- "deliveryDate": string,
+ "location": string (ALWAYS include the specific recognizable Egyptian city/district if mentioned, e.g. "New Cairo", "Sheikh Zayed, 6th of October", "New Capital", "Mostakbal City", "North Coast — Ras El Hekma", "Maadi", "Ain Sokhna" — do NOT stop at a vague label like "West Cairo" or "East Cairo" when the specific district/city appears),
+ "compound": string (project/compound name),
+ "developer": string (developer company name),
+ "phase": string (phase/zone name if mentioned),
+ "deliveryDate": string (e.g. "Ready", "Q4 2027", "4 years", "2028"),
  "finishing": one of ["","Not Finished","Semi Finished","Finished","Fully Finished"],
- "floor": string,
- "view": string,
- "guests": number (max guests the unit sleeps — for chalets/rentals),
+ "floor": string (e.g. "Ground", "Typical", "G+1+Roof"),
+ "floorsDescription": string (building structure/floors if stated),
+ "buildingType": string (e.g. "Standalone", "Twin House", "Corner Townhouse", "Middle Townhouse", "G+5"),
+ "unitModel": string (model name/type if single unit),
+ "unitCode": string (unit code if single unit),
+ "view": string (e.g. "Central Park", "Lagoon", "Sea View", "Clubhouse"),
+ "furnished": boolean,
+ "isResale": boolean,
+ "guests": number (max guests for chalets/rentals),
  "village": string (coastal village/resort name if any),
- "pricePeriod": one of ["total","night","week","month"] (how the price is quoted; use "total" for a sale, "night"/"week" for rentals),
+ "yallaSahel": boolean (true if located in North Coast / Sahel / Ras El Hekma / Sidi Abdel Rahman / Alamein),
+ "contactPhone": string (hotline or sales phone if printed),
+ "maintenanceFee": number (maintenance percentage or amount if stated, e.g. 8 or 10),
+ "projectAreaFeddan": number (total project area in feddans if stated),
+ "greenSpacePercent": number (green/open/water space percentage if stated),
  "paymentMethods": array subset of ["Cash","Installments","Bank Transfer","Mortgage"],
+ "financing": array of strings (any financing/mortgage terms if mentioned),
  "amenities": array of strings, each EXACTLY one of ["Clubhouse","Swimming Pools","Gym","Lagoons","Landscape","Security","Underground Garage","EV Chargers","Kids Area","Commercial Area","Mosque","Hotel","Jogging Track","Cycling Track","Sports Fields","Medical Center"],
- "paymentPlans": array of objects {"downPayment": number (percent), "years": number, "note": string},
- "units": array — INCLUDE ONLY IF the brochure lists MULTIPLE unit types; one object per unit type: {"title": string (e.g. "1 Bedroom"), "propertyType": one of the propertyType values above, "bedrooms": number, "bathrooms": number, "area": number (from), "areaTo": number (to), "price": number (starting price)},
- "description": string (rich — EOI/maintenance, project story and any details not captured above, in the brochure's own language)
+ "paymentPlans": array of ALL payment plans found: {"downPayment": number (percent, e.g. 5 or 10), "years": number (installment years, e.g. 8), "note": string (include contract %, quarterly/delivery %, EOI, cash discount %, maintenance %, club fee, and exact schedule)},
+ "units": array of ALL distinct unit types/models found in the brochure (even if just 1, up to 40): {"title": string (e.g. "Grand Chillout Villa" or "2 Bedroom Apartment Type A"), "propertyType": one of the propertyType values above, "bedrooms": number, "bathrooms": number, "area": number (m² from), "areaTo": number (m² to), "gardenArea": number, "roofArea": number, "price": number (full starting price digits), "note": string (floor/land/extra detail)},
+ "description": string (thorough, clean, well-structured summary in the brochure's primary language covering EVERY useful factual detail with clear line breaks: 1) Project Overview, Developer & Architect/Consultant, 2) Exact Location & Nearby Landmarks/Minutes, 3) Masterplan & Specs [feddan, footprint %, green space %, finishing, delivery, maintenance %, club fee, parking, EOI, cash discount], 4) Complete Unit Types Breakdown [every model with bedrooms, BUA, land/garden/roof, floor, starting price], 5) Complete Payment Plans, 6) All Amenities & Facilities [including extras not in the checkbox list], 7) Sales/Contact Notes if printed)
 }`;
-      const response = await generateContentResilient({
-        task: 'brochure',
-        contents: [{ role: 'user', parts: [ { text: prompt }, ...(fileParts as any[]) ] }],
-        config: { responseMimeType: 'application/json' },
-      });
-      const raw = (response.text || '')
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
-        .trim()
-        .replace(/^```json\s*/i, '')
-        .replace(/```$/, '')
-        .trim();
-      const rawParsed = JSON.parse(raw);
-      const parsed = Array.isArray(rawParsed) ? rawParsed[0] : rawParsed;
-      // Drop prototype-polluting keys and coerce values defensively — a brochure is
-      // untrusted input, and a NaN / over-long value would be rejected by the
-      // security rules and lose the whole submission.
-      const data: any = {};
-      for (const k of Object.keys(parsed || {})) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-        data[k] = parsed[k];
+
+      const digestBlock = fullTextDigest
+        ? `\n\n--- FULL PDF TEXT DIGEST (all ${totalPages} pages — use for names, amenities, location & unrendered pages; IF ANY DIGIT OR NUMBER DISAGREES WITH A RENDERED PAGE IMAGE, ESPECIALLY IN ARABIC RTL, ALWAYS TRUST THE RENDERED PAGE IMAGE) ---\n${fullTextDigest}\n--- END TEXT DIGEST ---`
+        : '';
+
+      let data: Record<string, any> = {};
+      let successfulBatches = 0;
+      let batchWarning: string | undefined;
+
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i];
+        const pageLabel = batch.pageNumbers.join(', ');
+        setImportNote(
+          batches.length > 1
+            ? isRtl
+              ? `جاري القراءة الدقيقة — الدفعة ${i + 1} من ${batches.length} (صفحات: ${pageLabel} من ${totalPages})...`
+              : `Deep reading — batch ${i + 1} of ${batches.length} (pages: ${pageLabel} of ${totalPages})...`
+            : isRtl
+              ? `جاري القراءة الدقيقة لعدد ${totalRendered} من ${totalPages} صفحة واستخراج كل التفاصيل...`
+              : `Deep reading ${totalRendered} of ${totalPages} pages and extracting all details...`
+        );
+
+        const prompt =
+          i === 0
+            ? `You are an expert, meticulous Egyptian real-estate document analyst. Read EVERY attached page image carefully word-by-word (Arabic, English, or mixed — inspect every table, badge, caption, footnote, map, and floor-plan label).
+CRITICAL RULES:
+- Extract EVERY useful fact shown in the brochure. NEVER invent, guess, or fabricate any number, price, area, or percentage not explicitly present.
+- If the brochure lists multiple unit types, include EVERY single one inside "units", and set the base root "price"/"area" to the entry/smallest unit.
+- Convert shorthand prices ("12.5M", "12.5 مليون", "850K") and Arabic-Indic digits ("١٢,٥٠٠,٠٠٠") into plain ASCII numbers (12500000).
+- If a page image and the PDF text digest disagree on any digit (due to Arabic RTL reordering), ALWAYS trust the rendered page image.
+- Return ONLY valid JSON (no markdown fences, no commentary), omitting keys that are truly absent:
+${schemaInstructions}${digestBlock}`
+            : `You are continuing the exhaustive extraction of the SAME real-estate brochure. Attached are additional rendered pages (${pageLabel} of ${totalPages}).
+Already extracted JSON from earlier pages:
+${JSON.stringify({ ...data, description: typeof data.description === 'string' ? data.description.slice(0, 2500) : undefined })}
+
+Inspect these new pages carefully word-by-word (especially unit tables, floor plans, prices, areas, payment plans, amenities, landmarks, maintenance, and developer contact).
+Return ONLY valid JSON matching the exact same schema, containing:
+- Any missing scalar fields discovered on these pages (or more specific location/delivery/finishing).
+- ALL additional/newly seen unit types in "units" (with exact areas, bedrooms, bathrooms, prices, garden/roof).
+- ALL additional payment plans and amenities found on these pages.
+- In "description", write ONLY the NEW/additional useful factual details discovered on these pages that were not already captured (do not repeat the previous summary verbatim).
+NEVER invent numbers; omit keys with no new data.
+Schema:
+${schemaInstructions}`;
+
+        try {
+          const response = await generateContentResilient({
+            task: 'brochure',
+            contents: [{ role: 'user', parts: [{ text: prompt }, ...(batch.parts as any[])] }],
+            config: { responseMimeType: 'application/json' },
+          });
+          const extracted = extractJsonFromAiText(response.text || '');
+          data = i === 0 ? extracted : mergeBrochureExtractions(data, extracted);
+          successfulBatches++;
+        } catch (batchErr) {
+          console.error(`Brochure batch ${i + 1}/${batches.length} failed:`, batchErr);
+          if (successfulBatches === 0) throw batchErr;
+          batchWarning = isRtl
+            ? `تم استخراج ${successfulBatches} من ${batches.length} دفعات بنجاح، وتعذّر قراءة باقي الصفحات (${pageLabel}) — راجع البيانات قبل النشر.`
+            : `Extracted ${successfulBatches} of ${batches.length} batches; skipped batch ${i + 1} (pages ${pageLabel}) — please review before publishing.`;
+          break;
+        }
       }
-      /** Finite number as string, else '' (so it never becomes NaN downstream). */
-      const num = (v: any) => { const n = Number(v); return Number.isFinite(n) ? String(n) : ''; };
-      /** Trimmed string capped below the matching Firestore rule limit. */
-      const str = (v: any, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-      setFormData(prev => ({
+
+      const numStrVal = (v: unknown) => {
+        const n = parseBrochureNumber(v);
+        return n !== null ? String(Math.round(n * 100) / 100) : '';
+      };
+      const intPriceStr = (v: unknown) => {
+        const n = parseBrochureNumber(v);
+        return n !== null && n > 0 ? String(Math.round(n)) : '';
+      };
+      const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+      // Normalize extracted units first so missing root price/area can be derived cleanly.
+      const rawUnits = Array.isArray(data.units) ? data.units : [];
+      const normalizedUnits = rawUnits
+        .filter((u: any) => u && typeof u === 'object')
+        .slice(0, 40)
+        .map((u: any) => ({
+          title: typeof u.title === 'string' ? u.title.trim() : '',
+          propertyType: PROPERTY_TYPES.some((p) => p.value === u.propertyType)
+            ? u.propertyType
+            : PROPERTY_TYPES.some((p) => p.value === data.propertyType)
+              ? data.propertyType
+              : 'Apartment',
+          bedrooms: numStrVal(u.bedrooms),
+          bathrooms: numStrVal(u.bathrooms),
+          area: numStrVal(u.area),
+          areaTo: numStrVal(u.areaTo),
+          price: intPriceStr(u.price),
+        }))
+        .filter((u) => u.title || u.area || u.price);
+
+      const unitPrices = normalizedUnits
+        .map((u) => Number(u.price))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const unitAreas = normalizedUnits
+        .flatMap((u) => [Number(u.area), Number(u.areaTo)])
+        .filter((n) => Number.isFinite(n) && n > 0);
+
+      const derivedPrice = intPriceStr(data.price) || (unitPrices.length ? String(Math.min(...unitPrices)) : '');
+      const derivedArea = numStrVal(data.area) || (unitAreas.length ? String(Math.min(...unitAreas)) : '');
+      const derivedAreaTo =
+        numStrVal(data.areaTo) ||
+        (unitAreas.length > 1 && Math.max(...unitAreas) > Number(derivedArea || 0)
+          ? String(Math.max(...unitAreas))
+          : '');
+      const firstUnit = normalizedUnits[0];
+      const extractedLocation = str(data.location, 199);
+      const extractedVillage = str(data.village, 119);
+      const isCoastal =
+        data.yallaSahel === true ||
+        /north coast|sahel|ras el|hekma|sidi abdel|sidi heneish|alamein|marassi|hacienda|fouka|الساحل|راس الحكمة|رأس الحكمة|العلمين|مراسي/i.test(
+          `${extractedLocation} ${extractedVillage} ${str(data.compound, 120)}`
+        );
+
+      const normalizedFinishing = (() => {
+        const rawFin = str(data.finishing, 40).toLowerCase();
+        if (!rawFin) return '';
+        const exact = FINISHING_OPTIONS.find((f) => f.value.toLowerCase() === rawFin);
+        if (exact) return exact.value;
+        if (/fully|super\s*lux|ultra|تشطيب كامل|متشطب/i.test(rawFin)) return 'Fully Finished';
+        if (/semi|نصف تشطيب/i.test(rawFin)) return 'Semi Finished';
+        if (/core|shell|red brick|without|بدون تشطيب|طوب أحمر/i.test(rawFin)) return 'Not Finished';
+        return '';
+      })();
+
+      setFormData((prev) => ({
         ...prev,
-        title: str(data.title, 199) || prev.title,
-        propertyType: PROPERTY_TYPES.some(p => p.value === data.propertyType) ? data.propertyType : prev.propertyType,
-        price: data.price != null && num(data.price) ? num(data.price).replace(/[^0-9]/g, '') : prev.price,
-        currency: data.currency === 'USD' ? 'USD' : (data.currency === 'EGP' ? 'EGP' : prev.currency),
-        area: num(data.area) || prev.area,
-        areaTo: num(data.areaTo) || prev.areaTo,
-        bedrooms: num(data.bedrooms) || prev.bedrooms,
-        bathrooms: num(data.bathrooms) || prev.bathrooms,
-        location: str(data.location, 199) || prev.location,
+        title: str(data.title, 199) || str(data.compound, 199) || prev.title,
+        propertyType: PROPERTY_TYPES.some((p) => p.value === data.propertyType)
+          ? data.propertyType
+          : firstUnit?.propertyType || prev.propertyType,
+        status: data.status === 'For Rent' || data.status === 'For Sale' ? data.status : prev.status,
+        price: derivedPrice || prev.price,
+        currency: data.currency === 'USD' ? 'USD' : data.currency === 'EGP' ? 'EGP' : prev.currency,
+        area: derivedArea || prev.area,
+        areaTo: derivedAreaTo || prev.areaTo,
+        bedrooms: numStrVal(data.bedrooms) || firstUnit?.bedrooms || prev.bedrooms,
+        bathrooms: numStrVal(data.bathrooms) || firstUnit?.bathrooms || prev.bathrooms,
+        location: extractedLocation || prev.location,
         compound: str(data.compound, 119) || prev.compound,
         developer: str(data.developer, 119) || prev.developer,
         deliveryDate: str(data.deliveryDate, 49) || prev.deliveryDate,
-        finishing: FINISHING_OPTIONS.some(f => f.value === data.finishing) ? data.finishing : prev.finishing,
+        finishing: normalizedFinishing || prev.finishing,
         floor: str(data.floor, 29) || prev.floor,
         view: str(data.view, 59) || prev.view,
-        guests: num(data.guests) || prev.guests,
-        village: str(data.village, 119) || prev.village,
-        pricePeriod: ['total', 'night', 'week', 'month'].includes(data.pricePeriod) ? data.pricePeriod : prev.pricePeriod,
+        guests: numStrVal(data.guests) || prev.guests,
+        village: extractedVillage || prev.village,
+        yallaSahel: isCoastal ? true : prev.yallaSahel,
+        contactPhone: str(data.contactPhone, 40) || prev.contactPhone,
+        furnished: typeof data.furnished === 'boolean' ? data.furnished : prev.furnished,
+        isResale: typeof data.isResale === 'boolean' ? data.isResale : prev.isResale,
+        pricePeriod: ['total', 'night', 'week', 'month'].includes(data.pricePeriod)
+          ? data.pricePeriod
+          : prev.pricePeriod,
         description: str(data.description, 49999) || prev.description,
       }));
+
+      // Preserve extra structured brochure metadata for Neon DB persistence.
+      const extras: Record<string, unknown> = {};
+      if (str(data.phase, 100)) extras.phase = str(data.phase, 100);
+      if (str(data.unitModel, 100)) extras.unitModel = str(data.unitModel, 100);
+      if (str(data.buildingType, 100)) extras.buildingType = str(data.buildingType, 100);
+      if (str(data.floorsDescription, 120)) extras.floorsDescription = str(data.floorsDescription, 120);
+      const garden = parseBrochureNumber(data.gardenArea);
+      if (garden && garden > 0) extras.gardenArea = garden;
+      const roof = parseBrochureNumber(data.roofArea);
+      if (roof && roof > 0) extras.roofArea = roof;
+      const maint = parseBrochureNumber(data.maintenanceFee);
+      if (maint && maint > 0) extras.maintenanceFee = maint;
+      const feddan = parseBrochureNumber(data.projectAreaFeddan);
+      if (feddan && feddan > 0) extras.projectAreaFeddan = feddan;
+      const green = parseBrochureNumber(data.greenSpacePercent);
+      if (green && green > 0) extras.greenSpacePercent = green;
+      if (Array.isArray(data.financing)) {
+        const finList = data.financing
+          .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+          .slice(0, 10);
+        if (finList.length) extras.financing = finList;
+      }
+      setExtraBrochureFields(extras);
+
       if (Array.isArray(data.paymentMethods)) {
-        const valid = data.paymentMethods.filter((m: string) => PAYMENT_OPTIONS.some(p => p.value === m));
+        const valid = data.paymentMethods.filter((m: string) => PAYMENT_OPTIONS.some((p) => p.value === m));
         if (valid.length) setPaymentMethods(valid);
       }
+      let amenityCount = 0;
       if (Array.isArray(data.amenities)) {
-        const valid = data.amenities.filter((a: string) => AMENITIES.some(x => x.value === a));
-        if (valid.length) setAmenities(valid);
+        const valid = data.amenities.filter((a: string) => AMENITIES.some((x) => x.value === a));
+        if (valid.length) {
+          setAmenities(valid);
+          amenityCount = valid.length;
+        }
       }
+      let planCount = 0;
       if (Array.isArray(data.paymentPlans)) {
         const plans = data.paymentPlans
           .filter((p: any) => p && (p.downPayment != null || p.years != null || p.note))
-          .slice(0, 10)
-          .map((p: any) => ({ downPayment: p.downPayment != null ? String(p.downPayment) : '', years: p.years != null ? String(p.years) : '', note: typeof p.note === 'string' ? p.note : '' }));
-        if (plans.length) setPaymentPlans(plans);
+          .slice(0, 15)
+          .map((p: any) => ({
+            downPayment: numStrVal(p.downPayment),
+            years: numStrVal(p.years),
+            note: typeof p.note === 'string' ? p.note.trim() : '',
+          }));
+        if (plans.length) {
+          setPaymentPlans(plans);
+          planCount = plans.length;
+        }
       }
       let unitCount = 0;
-      if (Array.isArray(data.units) && data.units.length > 1) {
-        const finiteDigitStr = (val: unknown) => {
-          if (val === null || val === undefined || val === '') return '';
-          const n = Number(val);
-          return Number.isFinite(n) ? String(n) : '';
-        };
-        const variants = data.units.slice(0, 20).map((u: any) => ({
-          title: typeof u.title === 'string' ? u.title : '',
-          propertyType: PROPERTY_TYPES.some(p => p.value === u.propertyType) ? u.propertyType : (PROPERTY_TYPES.some(p => p.value === data.propertyType) ? data.propertyType : 'Apartment'),
-          bedrooms: finiteDigitStr(u.bedrooms),
-          bathrooms: finiteDigitStr(u.bathrooms),
-          area: finiteDigitStr(u.area),
-          areaTo: finiteDigitStr(u.areaTo),
-          price: u.price != null ? String(u.price).replace(/[^0-9]/g, '') : '',
-        }));
-        setUnitVariants(variants);
-        unitCount = variants.length;
+      if (normalizedUnits.length > 1) {
+        setUnitVariants(normalizedUnits);
+        unitCount = normalizedUnits.length;
       }
-      alert(isRtl
-        ? (unitCount > 1
-            ? `تم استخراج المشروع و${unitCount} أنواع وحدات ✅ راجعها — هيتنشر إعلان لكل نوع.`
-            : 'تم استخراج البيانات من البروشور ✅ راجعها وعدّل أي حاجة قبل النشر.')
-        : (unitCount > 1
-            ? `Extracted the project and ${unitCount} unit types ✅ review — one listing will be published per type.`
-            : 'Extracted from the brochure ✅ review and edit anything before publishing.'));
+
+      setImportSummary({
+        pagesRead: totalRendered,
+        totalPages,
+        batches: successfulBatches,
+        unitCount,
+        planCount,
+        amenityCount,
+        warning: batchWarning,
+      });
     } catch (err) {
       console.error('Brochure import failed', err);
       alert(aiErrorMessage(err, isRtl));
@@ -784,6 +965,7 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
     // opposite is needed: updateDoc merges, so an omitted key is an unchanged key
     // and the owner could never clear a phone number or drop a payment plan.
     const optional: Record<string, unknown> = {
+      ...extraBrochureFields,
       videoUrl: formData.videoUrl,
       digitalTwinUrl: formData.digitalTwinUrl,
       contactPhone: formData.contactPhone.trim(),
@@ -905,6 +1087,8 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
       setAmenities([]);
       setPaymentPlans([]);
       setUnitVariants([]);
+      setExtraBrochureFields({});
+      setImportSummary(null);
       setThreeDTour(undefined);
       setShowScanQualityAudit(false);
       setUseCaptureWizard(false);
@@ -1014,8 +1198,45 @@ Return ONLY valid JSON (no markdown), omitting any key you can't find:
                     <div className="flex-1">
                       <h3 className="font-bold text-slate-900 dark:text-white">{isRtl ? '✨ استيراد ذكي من بروشور' : '✨ AI Import from Brochure'}</h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">{isRtl ? 'ارفع بروشور المشروع (PDF أو صورة) والذكاء الاصطناعي هيقرا كل حاجة ويملأ البيانات تلقائيًا — راجعها وعدّل قبل النشر.' : 'Upload the project brochure (PDF or image) and AI reads everything and auto-fills the fields — review before publishing.'}</p>
-                      {importNote && <p className="text-xs font-bold text-brand-600 dark:text-brand-400 mt-2">{importNote}</p>}
-                      <input type="file" accept="application/pdf,image/*" onChange={handleBrochureImport} className="hidden" id="brochure-import" disabled={importing} />
+                      {importNote && (
+                        <p role="status" aria-live="polite" className="text-xs font-bold text-brand-600 dark:text-brand-400 mt-2 flex items-center gap-1.5">
+                          <Loader2 size={13} className="animate-spin shrink-0" aria-hidden="true" />
+                          <span>{importNote}</span>
+                        </p>
+                      )}
+                      {importSummary && !importing && (
+                        <div className="mt-3 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <p className="font-bold flex items-center gap-1.5">
+                              <CheckCircle size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                              <span>
+                                {isRtl
+                                  ? `تمت قراءة ${importSummary.pagesRead} من ${importSummary.totalPages} صفحة${importSummary.batches > 1 ? ` (${importSummary.batches} دفعات)` : ''} واستخراج البيانات بنجاح.`
+                                  : `Read ${importSummary.pagesRead} of ${importSummary.totalPages} page(s)${importSummary.batches > 1 ? ` (${importSummary.batches} batches)` : ''} and extracted details.`}
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90">
+                              {isRtl
+                                ? `${importSummary.unitCount > 0 ? `${importSummary.unitCount} نماذج وحدات · ` : ''}${importSummary.planCount} خطط سداد · ${importSummary.amenityCount} مرفق — راجع الأرقام وعدّل أي تفاصيل قبل النشر.`
+                                : `${importSummary.unitCount > 0 ? `${importSummary.unitCount} unit types · ` : ''}${importSummary.planCount} payment plan(s) · ${importSummary.amenityCount} amenities — review before publishing.`}
+                            </p>
+                            {importSummary.warning && (
+                              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                                {importSummary.warning}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setImportSummary(null)}
+                            aria-label={isRtl ? 'إغلاق ملخص الاستخراج' : 'Dismiss extraction summary'}
+                            className="p-1 rounded-lg hover:bg-emerald-200/60 dark:hover:bg-emerald-900/60 cursor-pointer shrink-0"
+                          >
+                            <X size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                      <input type="file" accept=".pdf,application/pdf,image/*" onChange={handleBrochureImport} className="hidden" id="brochure-import" disabled={importing} />
                       <label htmlFor="brochure-import" className={`inline-flex mt-3 items-center gap-2 px-4 py-2 rounded-xl font-bold text-sm transition-colors ${importing ? 'bg-slate-200 dark:bg-slate-700 text-slate-500 cursor-wait' : 'bg-brand-600 hover:bg-brand-700 text-white cursor-pointer'}`}>
                         {importing ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
                         {importing ? (isRtl ? 'جاري القراءة والاستخراج...' : 'Reading & extracting...') : (isRtl ? 'ارفع بروشور' : 'Upload brochure')}

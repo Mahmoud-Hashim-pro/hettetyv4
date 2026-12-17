@@ -14,6 +14,10 @@ import {
   CheckCircle2,
   Cpu,
   AlertCircle,
+  Trash2,
+  MessageSquare,
+  Plus,
+  Search,
 } from 'lucide-react';
 import {
   Property,
@@ -35,10 +39,12 @@ import {
   doc,
   updateDoc,
   addDoc,
+  deleteDoc,
   collection,
   query,
   where,
   onSnapshot,
+  onAuthStateChanged,
 } from '../firebase';
 import {
   DISTRICT_BENCHMARKS,
@@ -54,6 +60,8 @@ interface RealEstateAdvisorProps {
   isRtl: boolean;
   properties: Property[];
   userName?: string | null;
+  userId?: string | null;
+  onRequireLogin?: () => void;
   onShow3D?: (propertyId: string) => void;
   onOpenProperty?: (propertyId: string) => void;
 }
@@ -67,6 +75,55 @@ interface AdvisorUiMessage extends ChatMessage {
 }
 
 type AdvisorConnectionStatus = 'online' | 'local-engine';
+
+const GUEST_SESSIONS_STORAGE_KEY = 'hettety_advisor_guest_sessions_v1';
+const MAX_SAVED_SESSIONS = 40;
+
+function readGuestSessions(): ChatSession[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(GUEST_SESSIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((s: any) => s && typeof s.id === 'string' && Array.isArray(s.messages))
+      .map((s: any) => ({
+        ...s,
+        messages: s.messages.map((m: any) => ({
+          ...m,
+          timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
+        })),
+      }))
+      .sort((a: ChatSession, b: ChatSession) => {
+        const timeA = a.lastUpdatedAt ? new Date(a.lastUpdatedAt).getTime() : 0;
+        const timeB = b.lastUpdatedAt ? new Date(b.lastUpdatedAt).getTime() : 0;
+        return timeB - timeA;
+      });
+  } catch {
+    return [];
+  }
+}
+
+function writeGuestSessions(list: ChatSession[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const serialized = list.slice(0, MAX_SAVED_SESSIONS).map((s) => ({
+      ...s,
+      messages: s.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+        timestamp:
+          m.timestamp instanceof Date
+            ? m.timestamp.toISOString()
+            : new Date(m.timestamp).toISOString(),
+      })),
+    }));
+    window.localStorage.setItem(GUEST_SESSIONS_STORAGE_KEY, JSON.stringify(serialized));
+  } catch {
+    // Ignore quota/storage errors
+  }
+}
 
 const DEFAULT_ADVISOR_PROFILE: AdvisorFinancialProfile = {
   budget: 0,
@@ -839,6 +896,8 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
   isRtl,
   properties,
   userName,
+  userId,
+  onRequireLogin,
   onShow3D,
   onOpenProperty,
 }) => {
@@ -846,9 +905,15 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
   const [messages, setMessages] = useState<AdvisorUiMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [activeUid, setActiveUid] = useState<string | null>(
+    () => userId ?? auth.currentUser?.uid ?? null
+  );
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
-  const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
+  const [showSessionsDrawer, setShowSessionsDrawer] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [sessionSearch, setSessionSearch] = useState('');
   // Defaults to 'online' so initial UI renders crisp "Online & Ready" (and keeps unit tests deterministic)
   const [connectionStatus, setConnectionStatus] = useState<AdvisorConnectionStatus>('online');
   const [providerLabel, setProviderLabel] = useState<string | null>(null);
@@ -856,11 +921,36 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   // Persistent refs: profile updates NEVER wipe chat conversation state!
   const messagesRef = useRef<AdvisorUiMessage[]>([]);
+  const currentSessionIdRef = useRef<string | null>(null);
+  const sessionsRef = useRef<ChatSession[]>([]);
   const systemInstructionRef = useRef<string>('');
 
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  // Keep activeUid in sync with prop changes and async auth session restoration
+  useEffect(() => {
+    if (userId !== undefined) {
+      setActiveUid(userId ?? auth.currentUser?.uid ?? null);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    if (typeof onAuthStateChanged !== 'function') return;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setActiveUid(u?.uid ?? null);
+    });
+    return () => unsub?.();
+  }, []);
 
   // Evaluated properties
   const evaluatedProperties: AdvisorPropertyFit[] = useMemo(() => {
@@ -926,16 +1016,25 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
     };
   }, [evaluatedProperties]);
 
-  // Chat Sessions Persistence Listener (routes through src/firebase.ts -> Neon Postgres)
+  // Chat Sessions Persistence Listener (Neon Postgres for signed-in users, localStorage for guests)
   useEffect(() => {
-    if (!auth.currentUser) {
-      setSessions([]);
+    if (!activeUid) {
+      if (currentSessionIdRef.current && !currentSessionIdRef.current.startsWith('guest_')) {
+        currentSessionIdRef.current = null;
+        setCurrentSessionId(null);
+        messagesRef.current = [];
+        setMessages([]);
+      }
+      const guestList = readGuestSessions();
+      sessionsRef.current = guestList;
+      setSessions(guestList);
       return;
     }
-    const q = query(
-      collection(db, 'chat_sessions'),
-      where('userId', '==', auth.currentUser.uid)
-    );
+    if (currentSessionIdRef.current?.startsWith('guest_')) {
+      currentSessionIdRef.current = null;
+      setCurrentSessionId(null);
+    }
+    const q = query(collection(db, 'chat_sessions'), where('userId', '==', activeUid));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const data = snapshot.docs.map((docSnap) => {
         const d = docSnap.data();
@@ -949,22 +1048,62 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
         } as ChatSession;
       });
       setSessions(
-        data.sort((a, b) => {
-          const timeA = a.lastUpdatedAt ? new Date(a.lastUpdatedAt).getTime() : 0;
-          const timeB = b.lastUpdatedAt ? new Date(b.lastUpdatedAt).getTime() : 0;
-          return timeB - timeA;
-        })
+        data
+          .sort((a, b) => {
+            const timeA = a.lastUpdatedAt ? new Date(a.lastUpdatedAt).getTime() : 0;
+            const timeB = b.lastUpdatedAt ? new Date(b.lastUpdatedAt).getTime() : 0;
+            return timeB - timeA;
+          })
+          .slice(0, MAX_SAVED_SESSIONS)
       );
     });
     return () => unsubscribe();
-  }, []);
+  }, [activeUid]);
+
+  // Start a clean new discussion while preserving previous sessions in history
+  const handleNewSession = () => {
+    setMessages([]);
+    messagesRef.current = [];
+    setCurrentSessionId(null);
+    currentSessionIdRef.current = null;
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setShowSessionsDrawer(false);
+    }
+  };
 
   // Load selected session into messages cleanly
   const handleSelectSession = (session: ChatSession) => {
     setCurrentSessionId(session.id);
+    currentSessionIdRef.current = session.id;
     setMessages(session.messages);
     messagesRef.current = session.messages;
-    setShowSessionsDrawer(false);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setShowSessionsDrawer(false);
+    }
+  };
+
+  // Delete a saved consultation from history (Neon Postgres or local guest store)
+  const handleDeleteSession = async (sessionId: string) => {
+    const nextList = sessionsRef.current.filter((s) => s.id !== sessionId);
+    sessionsRef.current = nextList;
+    setSessions(nextList);
+    if (currentSessionIdRef.current === sessionId) {
+      setMessages([]);
+      messagesRef.current = [];
+      setCurrentSessionId(null);
+      currentSessionIdRef.current = null;
+    }
+    if (!activeUid) {
+      writeGuestSessions(nextList);
+      return;
+    }
+    try {
+      if (typeof deleteDoc === 'function') {
+        await deleteDoc(doc(db, 'chat_sessions', sessionId));
+      }
+    } catch (err) {
+      console.warn('Could not delete advisor chat session:', err);
+    }
   };
 
   // Scroll to bottom on message update
@@ -976,40 +1115,93 @@ export const RealEstateAdvisor: React.FC<RealEstateAdvisorProps> = ({
 
   const persistSession = useCallback(
     async (allMessages: AdvisorUiMessage[], firstPrompt: string) => {
-      if (!auth.currentUser) return;
-      try {
-        const isFirstMessage = allMessages.filter((m) => m.role === 'user').length === 1;
-        const existingTitle = sessions.find((s) => s.id === currentSessionId)?.title;
-        const sessionData = {
-          userId: auth.currentUser.uid,
-          title:
-            isFirstMessage || !existingTitle
-              ? firstPrompt.length > 36
-                ? `${firstPrompt.substring(0, 36)}...`
-                : firstPrompt
-              : existingTitle,
+      const uid = activeUid ?? auth.currentUser?.uid ?? null;
+      const nowIso = new Date().toISOString();
+      const existingId = currentSessionIdRef.current;
+      const isFirstMessage = allMessages.filter((m) => m.role === 'user').length === 1;
+      const existingTitle = sessionsRef.current.find((s) => s.id === existingId)?.title;
+      const cleanPrompt = firstPrompt.replace(/\s+/g, ' ').trim();
+      const title =
+        isFirstMessage || !existingTitle
+          ? cleanPrompt.length > 44
+            ? `${cleanPrompt.substring(0, 44)}...`
+            : cleanPrompt || (isRtl ? 'استشارة عقارية' : 'Property Consultation')
+          : existingTitle;
+
+      const serializedMessages = allMessages.map((m) => ({
+        role: m.role,
+        text: m.text,
+        timestamp:
+          m.timestamp instanceof Date
+            ? m.timestamp.toISOString()
+            : new Date(m.timestamp).toISOString(),
+      }));
+
+      if (!uid) {
+        const guestId = existingId || `guest_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const guestSession: ChatSession = {
+          id: guestId,
+          userId: 'guest',
+          title,
           messages: allMessages.map((m) => ({
             role: m.role,
             text: m.text,
-            timestamp:
-              m.timestamp instanceof Date
-                ? m.timestamp.toISOString()
-                : new Date(m.timestamp).toISOString(),
+            timestamp: m.timestamp instanceof Date ? m.timestamp : new Date(m.timestamp),
           })),
-          lastUpdatedAt: new Date().toISOString(),
+          lastUpdatedAt: nowIso,
+        };
+        const updated = [
+          guestSession,
+          ...sessionsRef.current.filter((s) => s.id !== guestId),
+        ].slice(0, MAX_SAVED_SESSIONS);
+        sessionsRef.current = updated;
+        setSessions(updated);
+        setCurrentSessionId(guestId);
+        currentSessionIdRef.current = guestId;
+        writeGuestSessions(updated);
+        return;
+      }
+
+      try {
+        const sessionData = {
+          userId: uid,
+          title,
+          messages: serializedMessages,
+          lastUpdatedAt: nowIso,
         };
 
-        if (currentSessionId) {
-          await updateDoc(doc(db, 'chat_sessions', currentSessionId), sessionData);
+        const remoteId = existingId && !existingId.startsWith('guest_') ? existingId : null;
+        let savedId = remoteId;
+        if (remoteId) {
+          await updateDoc(doc(db, 'chat_sessions', remoteId), sessionData);
         } else {
           const docRef = await addDoc(collection(db, 'chat_sessions'), sessionData);
+          savedId = docRef.id;
           setCurrentSessionId(docRef.id);
+          currentSessionIdRef.current = docRef.id;
+        }
+
+        if (savedId) {
+          const optimistic: ChatSession = {
+            id: savedId,
+            userId: uid,
+            title,
+            messages: allMessages.map((m) => ({
+              role: m.role,
+              text: m.text,
+              timestamp: m.timestamp instanceof Date ? m.timestamp : new Date(m.timestamp),
+            })),
+            lastUpdatedAt: nowIso,
+          };
+          setSessions((prev) =>
+            [optimistic, ...prev.filter((s) => s.id !== savedId)].slice(0, MAX_SAVED_SESSIONS)
+          );
         }
       } catch (persistErr) {
         console.warn('Could not persist advisor chat session:', persistErr);
       }
     },
-    [currentSessionId, sessions]
+    [activeUid, isRtl]
   );
 
   // Send or Retry Message
@@ -1261,29 +1453,40 @@ Disclaimer: Provided by HETTETY Smart Real Estate Advisor for property selection
             </div>
           </div>
 
-          {/* Action Buttons: Sessions History, New Session & Export Report */}
+          {/* Action Buttons: Sessions History (always visible), New Session & Export Report */}
           <div className="flex items-center gap-2 shrink-0">
-            {sessions.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowSessionsDrawer((v) => !v)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-brand-600 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
-                title={isRtl ? 'المحادثات السابقة' : 'Previous Sessions'}
-              >
-                <History size={13} aria-hidden="true" />
-                <span className="hidden md:inline">
-                  {isRtl ? `السجل (${sessions.length})` : `History (${sessions.length})`}
+            <button
+              type="button"
+              onClick={() => setShowSessionsDrawer((v) => !v)}
+              aria-expanded={showSessionsDrawer}
+              aria-controls="advisor-history-sidebar"
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                showSessionsDrawer
+                  ? 'bg-brand-600 text-white border-brand-600 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-brand-600 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
+              }`}
+              title={isRtl ? 'سجل المحادثات السابقة' : 'Chat History'}
+            >
+              <History size={13} aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {isRtl ? 'السجل' : 'History'}
+              </span>
+              {sessions.length > 0 && (
+                <span
+                  className={`inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-black ${
+                    showSessionsDrawer
+                      ? 'bg-white/20 text-white'
+                      : 'bg-brand-100 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300'
+                  }`}
+                >
+                  {sessions.length}
                 </span>
-              </button>
-            )}
+              )}
+            </button>
 
             <button
               type="button"
-              onClick={() => {
-                setMessages([]);
-                messagesRef.current = [];
-                setCurrentSessionId(null);
-              }}
+              onClick={handleNewSession}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-brand-600 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
               title={isRtl ? 'محادثة جديدة' : 'New Session'}
             >
@@ -1343,56 +1546,178 @@ Disclaimer: Provided by HETTETY Smart Real Estate Advisor for property selection
         )}
       </header>
 
+      {/* Main Workspace: Collapsible History Sidebar + Chat Stream */}
+      <div className="flex-1 flex overflow-hidden relative min-h-0">
+        {showSessionsDrawer && (
+          <div
+            onClick={() => setShowSessionsDrawer(false)}
+            className="fixed inset-0 bg-slate-950/40 backdrop-blur-[1px] z-30 lg:hidden"
+            aria-hidden="true"
+          />
+        )}
+
+        {showSessionsDrawer && (
+          <aside
+            id="advisor-history-sidebar"
+            aria-label={isRtl ? 'سجل المحادثات السابقة' : 'Saved Consultation History'}
+            className="absolute lg:static inset-y-0 start-0 z-40 w-72 shrink-0 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 flex flex-col shadow-2xl lg:shadow-none"
+          >
+            <div className="p-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <History size={15} className="text-brand-600 dark:text-accent-400 shrink-0" aria-hidden="true" />
+                <span className="text-xs font-black text-slate-900 dark:text-white truncate">
+                  {isRtl ? 'سجل المحادثات' : 'Chat History'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleNewSession}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-brand-600 hover:bg-brand-700 text-white transition-colors cursor-pointer"
+                  title={isRtl ? 'بدء محادثة جديدة' : 'Start a new chat'}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{isRtl ? 'جديدة' : 'New'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSessionsDrawer(false)}
+                  aria-label={isRtl ? 'إغلاق السجل' : 'Close history'}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {sessions.length >= 3 && (
+              <div className="p-2.5 border-b border-slate-100 dark:border-slate-800">
+                <div className="relative">
+                  <Search
+                    size={13}
+                    className="absolute top-1/2 -translate-y-1/2 start-2.5 text-slate-400 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={sessionSearch}
+                    onChange={(e) => setSessionSearch(e.target.value)}
+                    placeholder={isRtl ? 'ابحث في المحادثات...' : 'Search chats...'}
+                    aria-label={isRtl ? 'ابحث في المحادثات السابقة' : 'Search saved chats'}
+                    className="w-full ps-8 pe-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-brand-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1 custom-scrollbar">
+              {(() => {
+                const needle = sessionSearch.trim().toLowerCase();
+                const visible = needle
+                  ? sessions.filter((s) => (s.title || '').toLowerCase().includes(needle))
+                  : sessions;
+                if (visible.length === 0) {
+                  return (
+                    <div className="py-10 px-4 text-center space-y-2">
+                      <MessageSquare
+                        size={24}
+                        className="mx-auto text-slate-300 dark:text-slate-700"
+                        aria-hidden="true"
+                      />
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-400">
+                        {needle
+                          ? isRtl
+                            ? 'لا توجد محادثات مطابقة'
+                            : 'No matching chats'
+                          : isRtl
+                            ? 'لا توجد محادثات محفوظة بعد'
+                            : 'No saved chats yet'}
+                      </p>
+                      {!needle && (
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+                          {isRtl
+                            ? 'كل محادثة مع المستشار بتتحفظ هنا تلقائياً عشان ترجع لها في أي وقت.'
+                            : 'Every conversation is saved here automatically so you can revisit it anytime.'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                }
+                return visible.map((s) => {
+                  const isActive = currentSessionId === s.id;
+                  return (
+                    <div
+                      key={s.id}
+                      className={`group flex items-start gap-1.5 rounded-xl border transition-colors ${
+                        isActive
+                          ? 'bg-brand-50/90 dark:bg-brand-900/30 border-brand-200 dark:border-brand-800'
+                          : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSession(s)}
+                        className="flex-1 min-w-0 text-start px-3 py-2.5 cursor-pointer"
+                      >
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {s.title}
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
+                          <span>
+                            {s.messages.length} {isRtl ? 'رسالة' : 'msgs'}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            {s.lastUpdatedAt
+                              ? new Date(s.lastUpdatedAt).toLocaleDateString(
+                                  isRtl ? 'ar-EG' : 'en-US'
+                                )
+                              : ''}
+                          </span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteSession(s.id);
+                        }}
+                        aria-label={isRtl ? `حذف المحادثة ${s.title}` : `Delete chat ${s.title}`}
+                        title={isRtl ? 'حذف المحادثة' : 'Delete chat'}
+                        className="mt-2 me-1.5 p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 opacity-70 group-hover:opacity-100 focus:opacity-100 transition-all cursor-pointer shrink-0"
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            {!activeUid && (
+              <div className="p-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  {isRtl ? 'محفوظ محلياً على هذا الجهاز. ' : 'Saved locally on this device. '}
+                </span>
+                {onRequireLogin && (
+                  <button
+                    type="button"
+                    onClick={onRequireLogin}
+                    className="font-bold text-brand-600 dark:text-accent-400 hover:underline cursor-pointer"
+                  >
+                    {isRtl ? 'سجّل الدخول للمزامنة' : 'Sign in to sync'}
+                  </button>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+
       {/* Main Full-Width Chat Container */}
       <section
         aria-label={isRtl ? 'محادثة المستشار العقاري' : 'Real Estate Advisor conversation'}
-        className="flex-1 flex flex-col overflow-hidden relative"
+        className="flex-1 flex flex-col overflow-hidden relative min-w-0"
       >
-        {/* Saved Sessions Popover Drawer */}
-        {showSessionsDrawer && sessions.length > 0 && (
-          <aside
-            aria-label={isRtl ? 'سجل المحادثات السابقة' : 'Saved Consultation History'}
-            className="absolute top-3 end-4 z-30 w-72 sm:w-80 max-h-80 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col animate-fade-in"
-          >
-            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-              <span className="text-xs font-black text-slate-900 dark:text-white">
-                {isRtl ? 'استشاراتك المحفوظة' : 'Saved Consultations'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowSessionsDrawer(false)}
-                aria-label={isRtl ? 'إغلاق السجل' : 'Close history'}
-                className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-            <div className="overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-              {sessions.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => handleSelectSession(s)}
-                  className={`w-full text-start px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer ${
-                    currentSessionId === s.id ? 'bg-brand-50/70 dark:bg-brand-900/20' : ''
-                  }`}
-                >
-                  <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                    {s.title}
-                  </div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">
-                    {s.messages.length} {isRtl ? 'رسالة' : 'messages'} ·{' '}
-                    {s.lastUpdatedAt
-                      ? new Date(s.lastUpdatedAt).toLocaleDateString(
-                          isRtl ? 'ar-EG' : 'en-US'
-                        )
-                      : ''}
-                  </div>
-                </button>
-              ))}
-            </div>
-          </aside>
-        )}
 
         {/* Messages Stream */}
         <div
@@ -1712,6 +2037,7 @@ Disclaimer: Provided by HETTETY Smart Real Estate Advisor for property selection
           </div>
         </div>
       </section>
+      </div>
     </div>
   );
 };

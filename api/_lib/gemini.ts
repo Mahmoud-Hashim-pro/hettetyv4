@@ -9,7 +9,7 @@ import { AIRequest, Provider, ProviderError } from './types.js';
 
 const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_REQUEST_TIMEOUT_MS = 22_000;
-const HEAVY_REQUEST_TIMEOUT_MS = 38_000;
+const HEAVY_REQUEST_TIMEOUT_MS = 48_000;
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3-flash-preview';
 export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
@@ -100,8 +100,14 @@ export function createGeminiProvider(): Provider {
         const generationConfig: Record<string, unknown> = {};
         if (req.responseMimeType) generationConfig.responseMimeType = req.responseMimeType;
         if (req.responseSchema) generationConfig.responseSchema = req.responseSchema;
+        if (req.task === 'brochure' || req.task === 'ocr') {
+          generationConfig.temperature = 0.1;
+          generationConfig.maxOutputTokens = 8192;
+        }
         if (allowThinkingConfig && supportsThinkingLevel(model)) {
-          generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
+          generationConfig.thinkingConfig = {
+            thinkingLevel: req.task === 'brochure' ? 'low' : 'minimal',
+          };
         }
         if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
         return body;

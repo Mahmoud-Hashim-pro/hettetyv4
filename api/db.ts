@@ -398,6 +398,44 @@ function assertOwnerOrAdmin(
   }
 }
 
+function isPubliclyVisiblePropertyRecord(prop: Record<string, any> | null | undefined): boolean {
+  if (!prop) return false;
+  if ((prop.listingState || 'Live') !== 'Live') return false;
+  if (prop.verificationStatus === 'Rejected') return false;
+  if (prop.rejectedAt && prop.verificationStatus !== 'Verified') return false;
+  return true;
+}
+
+function sanitizePropertyForViewer(
+  prop: Record<string, any>,
+  auth: VerifiedAuthUser | null
+): Record<string, any> {
+  const isOwnerOrAdmin = Boolean(auth?.isAdmin || (auth && prop.authorUid && prop.authorUid === auth.uid));
+  if (isOwnerOrAdmin) return prop;
+  const {
+    legalDocs: _legalDocs,
+    verifiedBy: _verifiedBy,
+    reviewNote: _reviewNote,
+    rejectedAt: _rejectedAt,
+    authorUid: _authorUid,
+    passwordHash: _passwordHash,
+    password_hash: _passwordHashSnake,
+    raw_payload: _rawPayload,
+    ...publicFields
+  } = prop;
+  return publicFields;
+}
+
+function sanitizeReviewForViewer(
+  review: Record<string, any>,
+  auth: VerifiedAuthUser | null
+): Record<string, any> {
+  const isOwnerOrAdmin = Boolean(auth?.isAdmin || (auth && review.userId && review.userId === auth.uid));
+  if (isOwnerOrAdmin) return review;
+  const { email: _email, userEmail: _userEmail, ...publicReview } = review;
+  return publicReview;
+}
+
 export default async function handler(req: any, res: any) {
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (!['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
@@ -466,11 +504,23 @@ export default async function handler(req: any, res: any) {
         if (!isPublicReadTable && auth && !assertOwnerOrAdmin(table, item, auth)) {
           return res.status(403).json({ error: 'FORBIDDEN: Not authorized to read this record.' });
         }
-        if (table === 'properties' && item.listingState === 'Removed' && !auth?.isAdmin && item.authorUid !== auth?.uid) {
+        if (
+          table === 'properties' &&
+          !auth?.isAdmin &&
+          item.authorUid !== auth?.uid &&
+          !isPubliclyVisiblePropertyRecord(item)
+        ) {
           return res.status(404).json({ error: 'NOT_FOUND' });
         }
 
-        return res.status(200).json({ success: true, item, data: item });
+        const safeItem =
+          table === 'properties'
+            ? sanitizePropertyForViewer(item, auth)
+            : table === 'reviews'
+              ? sanitizeReviewForViewer(item, auth)
+              : item;
+
+        return res.status(200).json({ success: true, item: safeItem, data: safeItem });
       }
 
       // LIST operation
@@ -486,19 +536,31 @@ export default async function handler(req: any, res: any) {
           items = items.filter((item) => assertOwnerOrAdmin(table, item, auth));
         }
         if (table === 'properties') {
-          items = items.filter((p) =>
-            p.listingState !== 'Removed' || auth?.isAdmin || (auth && p.authorUid === auth.uid)
-          );
-          if (filters.authorUid) items = items.filter((p) => p.authorUid === filters.authorUid);
-          if (filters.status) items = items.filter((p) => p.status === filters.status);
-          if (filters.yallaSahel === 'true') items = items.filter((p) => Boolean(p.yallaSahel));
-          if (filters.location) {
-            const loc = filters.location.toLowerCase();
-            items = items.filter((p) => String(p.location || '').toLowerCase().includes(loc));
+          if (filters.authorUid && !auth?.isAdmin && String(filters.authorUid) !== auth?.uid) {
+            items = [];
+          } else {
+            items = items
+              .filter(
+                (p) =>
+                  auth?.isAdmin ||
+                  (auth && p.authorUid === auth.uid) ||
+                  isPubliclyVisiblePropertyRecord(p)
+              )
+              .map((p) => sanitizePropertyForViewer(p, auth));
+            if (filters.authorUid) items = items.filter((p) => p.authorUid === filters.authorUid);
+            if (filters.status) items = items.filter((p) => p.status === filters.status);
+            if (filters.yallaSahel === 'true') items = items.filter((p) => Boolean(p.yallaSahel));
+            if (filters.location) {
+              const loc = filters.location.toLowerCase();
+              items = items.filter((p) => String(p.location || '').toLowerCase().includes(loc));
+            }
           }
         }
-        if (table === 'reviews' && filters.propertyId) {
-          items = items.filter((r) => r.propertyId === filters.propertyId);
+        if (table === 'reviews') {
+          if (filters.propertyId) {
+            items = items.filter((r) => r.propertyId === filters.propertyId);
+          }
+          items = items.map((r) => sanitizeReviewForViewer(r, auth));
         }
         items = items.slice(0, limit);
         return res.status(200).json({ success: true, items, data: items, count: items.length });
@@ -510,16 +572,29 @@ export default async function handler(req: any, res: any) {
 
       switch (table) {
         case 'properties': {
-          const includeRemoved = Boolean(auth?.isAdmin);
+          const includeAll = Boolean(auth?.isAdmin);
           const callerUid = auth?.uid || null;
-          const authorFilter = filters.authorUid ? String(filters.authorUid) : null;
+          const requestedAuthor = filters.authorUid ? String(filters.authorUid) : null;
+          if (requestedAuthor && !includeAll && requestedAuthor !== callerUid) {
+            items = [];
+            break;
+          }
+          const authorFilter = requestedAuthor;
           const statusFilter = filters.status ? String(filters.status) : null;
           const yallaOnly = filters.yallaSahel === 'true';
           const locationPattern = filters.location ? `%${String(filters.location).trim()}%` : null;
 
           const rows = (await sql`
             SELECT * FROM properties
-            WHERE (${includeRemoved} OR COALESCE(listing_state, 'Live') <> 'Removed' OR (${callerUid}::text IS NOT NULL AND author_uid = ${callerUid}))
+            WHERE (
+                ${includeAll}
+                OR (${callerUid}::text IS NOT NULL AND author_uid = ${callerUid})
+                OR (
+                  COALESCE(listing_state, 'Live') = 'Live'
+                  AND COALESCE(verification_status, 'Pending') <> 'Rejected'
+                  AND (rejected_at IS NULL OR verification_status = 'Verified')
+                )
+              )
               AND (${authorFilter}::text IS NULL OR author_uid = ${authorFilter})
               AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
               AND (${!yallaOnly} OR yalla_sahel = TRUE)
@@ -527,7 +602,7 @@ export default async function handler(req: any, res: any) {
             ORDER BY created_at DESC
             LIMIT ${limit}
           `) as Record<string, any>[];
-          items = rows.map(mapPropertyRowToDomain);
+          items = rows.map((row) => sanitizePropertyForViewer(mapPropertyRowToDomain(row), auth));
           break;
         }
         case 'users': {
@@ -569,7 +644,7 @@ export default async function handler(req: any, res: any) {
           const rows = (filters.propertyId
             ? await sql`SELECT * FROM reviews WHERE property_id = ${filters.propertyId} ORDER BY created_at DESC LIMIT ${limit}`
             : await sql`SELECT * FROM reviews ORDER BY created_at DESC LIMIT ${limit}`) as Record<string, any>[];
-          items = rows.map(mapReviewRowToDomain);
+          items = rows.map((row) => sanitizeReviewForViewer(mapReviewRowToDomain(row), auth));
           break;
         }
         case 'reports': {

@@ -81,7 +81,12 @@ async function isPropertyPubliclyVisibleForKey(key: string): Promise<{ visible: 
     const parts = key.split('/').filter(Boolean);
     if (parts[0] === 'properties' && parts[1]) {
       const mockProp = mockPropertiesStore.get(parts[1]) ?? devMemoryStore.properties.get(parts[1]);
-      if (mockProp && (mockProp.listingState === 'Removed' || mockProp.listingState === 'Draft')) {
+      if (
+        mockProp &&
+        (mockProp.listingState === 'Removed' ||
+          mockProp.listingState === 'Draft' ||
+          (mockProp as any).verificationStatus === 'Rejected')
+      ) {
         return { visible: false, ownerUid: mockProp.authorUid };
       }
     }
@@ -91,14 +96,18 @@ async function isPropertyPubliclyVisibleForKey(key: string): Promise<{ visible: 
   await ensureNeonSchema();
   const sql = getNeonSql();
   const assetRows = (await sql`
-    SELECT ma.owner_uid, p.listing_state, p.author_uid
+    SELECT ma.owner_uid, p.listing_state, p.verification_status, p.author_uid
     FROM media_assets ma
     LEFT JOIN properties p ON p.id = ma.property_id
     WHERE ma.storage_key = ${key}
     LIMIT 1
   `) as Record<string, any>[];
 
-  if (assetRows[0]?.listing_state === 'Removed' || assetRows[0]?.listing_state === 'Draft') {
+  if (
+    assetRows[0]?.listing_state === 'Removed' ||
+    assetRows[0]?.listing_state === 'Draft' ||
+    assetRows[0]?.verification_status === 'Rejected'
+  ) {
     return {
       visible: false,
       ownerUid: assetRows[0].author_uid || assetRows[0].owner_uid,
@@ -108,9 +117,13 @@ async function isPropertyPubliclyVisibleForKey(key: string): Promise<{ visible: 
   const parts = key.split('/').filter(Boolean);
   if (parts[0] === 'properties' && parts[1]) {
     const propRows = (await sql`
-      SELECT listing_state, author_uid FROM properties WHERE id = ${parts[1]} LIMIT 1
+      SELECT listing_state, verification_status, author_uid FROM properties WHERE id = ${parts[1]} LIMIT 1
     `) as Record<string, any>[];
-    if (propRows[0]?.listing_state === 'Removed' || propRows[0]?.listing_state === 'Draft') {
+    if (
+      propRows[0]?.listing_state === 'Removed' ||
+      propRows[0]?.listing_state === 'Draft' ||
+      propRows[0]?.verification_status === 'Rejected'
+    ) {
       return { visible: false, ownerUid: propRows[0].author_uid };
     }
   }

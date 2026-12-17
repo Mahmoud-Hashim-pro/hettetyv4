@@ -55,6 +55,7 @@ import {
   filterAndSortProperties,
   extractDistrictFacets,
   countActiveFilters,
+  matchesSearchQuery,
 } from './core/use-cases/FilterPropertiesUseCase';
 import { seoManager, buildPageSeoMetadata, isKnownSeoPage } from './infrastructure/seo/SeoManager';
 
@@ -214,9 +215,23 @@ export default function App() {
   // Hash-based routing + Google OAuth callback handling
   useEffect(() => {
     const handleHashChange = () => {
+      const pathname = window.location.pathname || '/';
+      const isAdminPathname = /^\/admin(?:\/|$)/i.test(pathname);
+      const isNonRootPathname = pathname !== '/' && pathname !== '/index.html';
       const raw = window.location.hash.replace('#', '');
       const [hashPath, hashQuery] = raw.split('?');
       const [page, param] = (hashPath || '').split('/');
+
+      // Normalize direct non-root paths (e.g. /admin or arbitrary /foo) so users cannot
+      // linger on unauthorized or spoofed URL pathnames.
+      if (isAdminPathname && !page) {
+        setCurrentPage('manage-users');
+        window.history.replaceState(null, '', '/');
+        return;
+      }
+      if (isNonRootPathname) {
+        window.history.replaceState(null, '', page ? `/#${raw}` : '/');
+      }
 
       if (page === 'auth-callback') {
         const params = new URLSearchParams(hashQuery || '');
@@ -263,7 +278,11 @@ export default function App() {
 
     handleHashChange();
     window.addEventListener('hashchange', handleHashChange);
-    return () => window.removeEventListener('hashchange', handleHashChange);
+    window.addEventListener('popstate', handleHashChange);
+    return () => {
+      window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('popstate', handleHashChange);
+    };
   }, []);
 
   // Close profile / notification dropdowns on outside click
@@ -429,7 +448,18 @@ export default function App() {
   };
 
   const handleNav = (page: Page) => {
-    pushHash(page);
+    if (page === 'manage-users' && !isAdmin) {
+      if (window.location.pathname !== '/' || window.location.hash) {
+        window.history.replaceState(null, '', '/');
+      }
+      setCurrentPage('home');
+      return;
+    }
+    if (window.location.pathname !== '/' && window.location.pathname !== '/index.html') {
+      window.history.replaceState(null, '', `/#${page}`);
+    } else {
+      pushHash(page);
+    }
     setCurrentPage(page);
     setMobileMenuOpen(false);
     setShowNotifications(false);
@@ -604,14 +634,22 @@ export default function App() {
       if (ranked.length > 0) {
         setFilterCriteria((prev) => ({ ...prev, aiFilteredIds: ranked.map((r) => r.property.id) }));
       } else {
-        const q = queryText.toLowerCase();
-        const fallback = publicProperties.filter(
-          (p) =>
-            (p.title || '').toLowerCase().includes(q) ||
-            (p.location || '').toLowerCase().includes(q) ||
-            (p.compound || '').toLowerCase().includes(q) ||
-            (p.developer || '').toLowerCase().includes(q)
-        );
+        const fallback = publicProperties.filter((p) => {
+          const locationHaystack = [p.location, p.compound, p.village, p.title, p.phase]
+            .filter(Boolean)
+            .join(' ');
+          const haystack = [
+            locationHaystack,
+            p.developer,
+            p.propertyType,
+            p.unitModel,
+            p.buildingType,
+            p.description,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return matchesSearchQuery(haystack, queryText, { locationHaystack });
+        });
         setFilterCriteria((prev) => ({ ...prev, aiFilteredIds: fallback.map((p) => p.id) }));
       }
     } catch (err) {
@@ -654,20 +692,44 @@ export default function App() {
     }
   }, []);
 
+  const hasLoadedPropsRef = useRef(false);
+
   useEffect(() => {
     const fetchProps = async () => {
-      setLoadingProps(true);
+      if (!hasLoadedPropsRef.current) {
+        setLoadingProps(true);
+      }
       try {
         await refreshProperties();
       } catch (err) {
         console.error('Error fetching properties from Neon database:', err);
         setProperties([]);
       } finally {
+        hasLoadedPropsRef.current = true;
         setLoadingProps(false);
       }
     };
     fetchProps();
-  }, [refreshProperties]);
+  }, [refreshProperties, userEmail, isAdmin]);
+
+  // Strict client-side route guards: block URL tampering to admin or empty checkout routes.
+  useEffect(() => {
+    if (currentPage === 'manage-users' && isAuthReady) {
+      if (!isAdmin) {
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(null, '', '/');
+        }
+        setCurrentPage('home');
+      } else if (typeof window !== 'undefined' && window.location.hash !== '#manage-users' && window.location.hash !== '#admin') {
+        window.history.replaceState(null, '', '/#manage-users');
+      }
+    } else if (currentPage === 'payment' && !paymentProperty) {
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', '/#listings');
+      }
+      setCurrentPage('listings');
+    }
+  }, [currentPage, isAuthReady, isAdmin, paymentProperty]);
 
   // Dynamic Technical SEO Engine across all routes
   useEffect(() => {
@@ -725,6 +787,18 @@ export default function App() {
   }
 
   // Standalone Full-Viewport Enterprise Admin Command Center ("HETTETY Admin OS")
+  if (!showSplash && currentPage === 'manage-users' && !isAuthReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+        <Loader2 className="w-8 h-8 text-brand-500 animate-spin" aria-label="Loading" />
+      </div>
+    );
+  }
+
+  if (!showSplash && currentPage === 'manage-users' && !isAdmin) {
+    return null;
+  }
+
   if (!showSplash && currentPage === 'manage-users' && isAdmin) {
     return (
       <LoadErrorBoundary isRtl={isRtl} onClose={() => handleNav('home')}>
@@ -1105,6 +1179,8 @@ export default function App() {
                 isRtl={isRtl}
                 properties={publicProperties}
                 userName={userName}
+                userId={auth.currentUser?.uid || null}
+                onRequireLogin={() => handleNav('login')}
                 onShow3D={open3D}
                 onOpenProperty={openProperty}
               />

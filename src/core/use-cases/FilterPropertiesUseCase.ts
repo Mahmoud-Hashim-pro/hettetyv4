@@ -84,28 +84,335 @@ export const AiFilteredIdsSpecification: PropertySpecification = {
     Array.isArray(criteria.aiFilteredIds) ? criteria.aiFilteredIds.includes(property.id) : true,
 };
 
+/** Normalizes English/Arabic text (diacritics, alef/ta-marbuta, punctuation) for resilient search. */
+export function normalizeSearchText(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[&/_,.\-|()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface SearchSynonymGroup {
+  kind: 'location' | 'type';
+  triggers: string[];
+  matchTerms: string[];
+}
+
+const SEARCH_SYNONYM_GROUPS: readonly SearchSynonymGroup[] = [
+  {
+    kind: 'location',
+    triggers: ['maadi zamalek', 'المعادي والزمالك'],
+    matchTerms: ['maadi', 'zamalek', 'المعادي', 'معادي', 'الزمالك', 'زمالك', 'degla', 'دجله'],
+  },
+  {
+    kind: 'location',
+    triggers: [
+      'new cairo',
+      'fifth settlement',
+      '5th settlement',
+      'tagamoa',
+      'tagamo3',
+      'east cairo',
+      'القاهره الجديده',
+      'قاهره جديده',
+      'التجمع الخامس',
+      'التجمع',
+      'تجمع',
+      'شرق القاهره',
+    ],
+    matchTerms: [
+      'new cairo',
+      'fifth settlement',
+      '5th settlement',
+      'tagamoa',
+      'golden square',
+      'east cairo',
+      'beit el watan',
+      'rehab',
+      'madinaty',
+      'القاهره الجديده',
+      'التجمع',
+      'المربع الذهبي',
+      'شرق القاهره',
+      'بيت الوطن',
+      'الرحاب',
+      'مدينتي',
+    ],
+  },
+  {
+    kind: 'location',
+    triggers: [
+      'sheikh zayed',
+      'el sheikh zayed',
+      'new zayed',
+      'zayed',
+      '6th of october',
+      '6th october',
+      '6 october',
+      'october gardens',
+      'october',
+      'west cairo',
+      'الشيخ زايد',
+      'شيخ زايد',
+      'زايد الجديده',
+      'زايد',
+      '6 اكتوبر',
+      'السادس من اكتوبر',
+      'اكتوبر',
+      'غرب القاهره',
+    ],
+    matchTerms: [
+      'sheikh zayed',
+      'new zayed',
+      'zayed',
+      '6th of october',
+      '6th october',
+      '6 october',
+      'october',
+      'west cairo',
+      'westown',
+      'green belt',
+      'dahshur',
+      'الشيخ زايد',
+      'زايد',
+      'اكتوبر',
+      'غرب القاهره',
+      'الحزام الاخضر',
+    ],
+  },
+  {
+    kind: 'location',
+    triggers: [
+      'new administrative capital',
+      'administrative capital',
+      'new capital',
+      'nac',
+      'العاصمه الاداريه الجديده',
+      'العاصمه الاداريه',
+      'العاصمه',
+    ],
+    matchTerms: [
+      'new administrative capital',
+      'administrative capital',
+      'new capital',
+      'nac',
+      'r7',
+      'r8',
+      'acud',
+      'العاصمه الاداريه',
+      'العاصمه',
+    ],
+  },
+  {
+    kind: 'location',
+    triggers: ['north coast', 'sahel', 'الساحل الشمالي', 'الساحل', 'ساحل'],
+    matchTerms: [
+      'north coast',
+      'sahel',
+      'ras el hekma',
+      'ras al hekma',
+      'hekma',
+      'sidi abdel rahman',
+      'sidi abdelrahman',
+      'sidi heneish',
+      'alamein',
+      'marassi',
+      'hacienda',
+      'fouka',
+      'marina',
+      'الساحل',
+      'ساحل',
+      'راس الحكمه',
+      'سيدي عبد الرحمن',
+      'سيدي حنيش',
+      'العلمين',
+      'مراسي',
+    ],
+  },
+  {
+    kind: 'location',
+    triggers: ['mostakbal city', 'mostakbal', 'future city', 'مدينه المستقبل', 'المستقبل'],
+    matchTerms: ['mostakbal', 'future city', 'المستقبل', 'مستقبل'],
+  },
+  {
+    kind: 'location',
+    triggers: ['ain sokhna', 'el sokhna', 'sokhna', 'العين السخنه', 'السخنه'],
+    matchTerms: ['ain sokhna', 'sokhna', 'galala', 'السخنه', 'الجلاله'],
+  },
+  {
+    kind: 'location',
+    triggers: ['maadi', 'المعادي', 'معادي'],
+    matchTerms: ['maadi', 'degla', 'المعادي', 'معادي'],
+  },
+  {
+    kind: 'location',
+    triggers: ['zamalek', 'الزمالك', 'زمالك'],
+    matchTerms: ['zamalek', 'الزمالك', 'زمالك'],
+  },
+  {
+    kind: 'type',
+    triggers: ['townhouse', 'town house', 'تاون هاوس'],
+    matchTerms: ['townhouse', 'town house', 'تاون هاوس'],
+  },
+  {
+    kind: 'type',
+    triggers: ['twinhouse', 'twin house', 'توين هاوس'],
+    matchTerms: ['twinhouse', 'twin house', 'توين هاوس'],
+  },
+  {
+    kind: 'type',
+    triggers: ['standalone villa', 'standalone', 'villa', 'villas', 'فيلا', 'فيلات', 'فلل'],
+    matchTerms: ['villa', 'standalone', 'فيلا', 'فيلات', 'فلل'],
+  },
+  {
+    kind: 'type',
+    triggers: ['apartment', 'apartments', 'apt', 'flat', 'شقه', 'شقق'],
+    matchTerms: ['apartment', 'apt', 'flat', 'شقه', 'شقق'],
+  },
+  {
+    kind: 'type',
+    triggers: ['duplex', 'i villa', 'ivilla', 'دوبلكس', 'اي فيلا'],
+    matchTerms: ['duplex', 'i villa', 'ivilla', 'دوبلكس', 'اي فيلا'],
+  },
+  {
+    kind: 'type',
+    triggers: ['penthouse', 'بنتهاوس', 'بينتهاوس'],
+    matchTerms: ['penthouse', 'بنتهاوس', 'بينتهاوس'],
+  },
+  {
+    kind: 'type',
+    triggers: ['studio', 'ستوديو', 'استوديو'],
+    matchTerms: ['studio', 'ستوديو', 'استوديو'],
+  },
+  {
+    kind: 'type',
+    triggers: ['chalet', 'chalets', 'شاليه', 'شاليهات'],
+    matchTerms: ['chalet', 'شاليه', 'شاليهات'],
+  },
+  {
+    kind: 'type',
+    triggers: ['office', 'offices', 'مكتب', 'مكاتب', 'اداري'],
+    matchTerms: ['office', 'administrative', 'مكتب', 'مكاتب', 'اداري'],
+  },
+  {
+    kind: 'type',
+    triggers: ['retail', 'shop', 'commercial', 'محل', 'تجاري'],
+    matchTerms: ['retail', 'shop', 'commercial', 'محل', 'تجاري'],
+  },
+  {
+    kind: 'type',
+    triggers: ['land', 'plot', 'ارض', 'اراضي'],
+    matchTerms: ['land', 'plot', 'ارض', 'اراضي'],
+  },
+];
+
+const SEARCH_STOP_WORDS = new Set(['in', 'at', 'of', 'the', 'and', 'for', 'or', 'في', 'من', 'علي', 'و']);
+
+const SORTED_SYNONYM_TRIGGERS: ReadonlyArray<{ trigger: string; group: SearchSynonymGroup }> =
+  SEARCH_SYNONYM_GROUPS.flatMap((group) => group.triggers.map((trigger) => ({ trigger, group }))).sort(
+    (a, b) => b.trigger.length - a.trigger.length
+  );
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholePhrase(paddedHaystack: string, normalizedPhrase: string): boolean {
+  if (!normalizedPhrase) return false;
+  if (paddedHaystack.includes(` ${normalizedPhrase} `)) return true;
+  // Allow substring match for longer tokens (>= 4 chars, e.g. "hyde", "chillout", "october")
+  if (normalizedPhrase.length >= 4 && paddedHaystack.includes(normalizedPhrase)) return true;
+  return false;
+}
+
+/**
+ * Matches a property haystack against a bilingual, multi-word, or corridor-alias query.
+ * Atomic district/type phrases (e.g. "New Cairo", "Sheikh Zayed", "i villa", "فيلا") are
+ * extracted longest-first so "New Cairo" never falsely matches "New Capital" + "West Cairo",
+ * and "i villa" is never consumed by the shorter "villa" trigger.
+ */
+export function matchesSearchQuery(
+  rawHaystack: string,
+  rawQuery: string,
+  options?: { locationHaystack?: string }
+): boolean {
+  const haystack = normalizeSearchText(rawHaystack);
+  const query = normalizeSearchText(rawQuery);
+  if (!query) return true;
+  if (!haystack) return false;
+
+  const hasScopedLocation = options?.locationHaystack !== undefined;
+  const locationHaystack = hasScopedLocation
+    ? normalizeSearchText(options!.locationHaystack!)
+    : haystack;
+
+  const paddedHaystack = ` ${haystack} `;
+  const paddedLocationHaystack = ` ${locationHaystack} `;
+  let remaining = ` ${query} `;
+  const requiredGroups = new Set<SearchSynonymGroup>();
+
+  for (const { trigger, group } of SORTED_SYNONYM_TRIGGERS) {
+    const pattern = new RegExp(`(?:^|\\s)${escapeRegExp(trigger)}(?=\\s|$)`, 'g');
+    if (pattern.test(remaining)) {
+      requiredGroups.add(group);
+      remaining = remaining.replace(pattern, ' ');
+    }
+  }
+
+  // Only allow direct full-haystack substring shortcut when no location phrase was extracted
+  // (prevents a New Cairo listing whose description mentions "West Cairo" from matching "Sheikh Zayed").
+  const hasLocationGroup = Array.from(requiredGroups).some((g) => g.kind === 'location');
+  if ((!hasScopedLocation || !hasLocationGroup) && haystack.includes(query)) return true;
+
+  for (const group of requiredGroups) {
+    const target = group.kind === 'location' && hasScopedLocation ? paddedLocationHaystack : paddedHaystack;
+    const matched = group.matchTerms.some((term) => containsWholePhrase(target, term));
+    if (!matched) return false;
+  }
+
+  const leftoverTokens = remaining
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && !SEARCH_STOP_WORDS.has(tok));
+
+  if (leftoverTokens.length === 0) {
+    return requiredGroups.size > 0;
+  }
+
+  return leftoverTokens.every((tok) => containsWholePhrase(paddedHaystack, tok));
+}
+
 export const TextQuerySpecification: PropertySpecification = {
   name: 'query',
   // When AI semantic IDs are explicitly active, do not double-restrict with substring matching.
   isActive: (criteria) => criteria.aiFilteredIds === null && criteria.query.trim().length > 0,
   isSatisfiedBy: (property, criteria) => {
-    const needle = criteria.query.trim().toLowerCase();
-    if (!needle) return true;
-    const haystack = [
-      property.title,
+    const locationHaystack = [
       property.location,
       property.compound,
-      property.developer,
-      property.description,
-      property.unitCode,
       property.village,
-      property.propertyType,
+      property.title,
       property.phase,
     ]
       .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(needle);
+      .join(' ');
+    const haystack = [
+      locationHaystack,
+      property.developer,
+      property.description,
+      property.unitCode,
+      property.unitModel,
+      property.buildingType,
+      property.propertyType,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return matchesSearchQuery(haystack, criteria.query, { locationHaystack });
   },
 };
 
@@ -228,9 +535,8 @@ export const DistrictSpecification: PropertySpecification = {
   name: 'district',
   isActive: (criteria) => Boolean(criteria.district) && criteria.district !== 'all',
   isSatisfiedBy: (property, criteria) => {
-    const target = criteria.district.trim().toLowerCase();
-    const combined = `${property.location || ''} ${property.compound || ''} ${property.village || ''}`.toLowerCase();
-    return combined.includes(target);
+    const combined = `${property.location || ''} ${property.compound || ''} ${property.village || ''}`;
+    return matchesSearchQuery(combined, criteria.district);
   },
 };
 

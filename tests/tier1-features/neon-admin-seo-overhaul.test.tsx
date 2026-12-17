@@ -1151,10 +1151,11 @@ describe('HETTETY v4 — Neon Postgres, Standalone Admin OS, SOLID Filters, SEO 
         ).toBeInTheDocument();
       });
 
-      // Both Turn 1 and Turn 2 messages remain visible in conversation stream
-      expect(screen.getByText('I want to invest 10 million EGP in New Cairo')).toBeInTheDocument();
-      expect(screen.getByText(/New Cairo offers 8\.5% rental yields/i)).toBeInTheDocument();
-      expect(screen.getByText('What installment plans work best there?')).toBeInTheDocument();
+      // Both Turn 1 and Turn 2 messages remain visible in conversation stream (and Turn 1 is saved in history sidebar)
+      const stream = screen.getByRole('region', { name: /Real Estate Advisor conversation/i });
+      expect(within(stream).getByText('I want to invest 10 million EGP in New Cairo')).toBeInTheDocument();
+      expect(within(stream).getByText(/New Cairo offers 8\.5% rental yields/i)).toBeInTheDocument();
+      expect(within(stream).getByText('What installment plans work best there?')).toBeInTheDocument();
 
       // Wire payload for Turn 2 includes complete Turn 1 history before Turn 2 user turn
       expect(capturedBodies).toHaveLength(2);

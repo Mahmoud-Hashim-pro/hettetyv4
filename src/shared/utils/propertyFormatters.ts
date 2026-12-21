@@ -10,6 +10,7 @@ import {
   FINISHING_OPTIONS,
   AMENITIES,
 } from '../../core/domain/catalogs';
+import { isHostedInteractiveTourUrl } from '../../lib/3d/interactive-tours';
 
 /** Converts Arabic-Indic (٠-٩) and Persian (۰-۹) numerals to Latin 0-9. */
 export const normalizeNumerals = (value: string): string =>
@@ -38,13 +39,16 @@ export const downloadCsv = (filename: string, rows: Record<string, any>[]) => {
 };
 
 /**
- * Returns the URL only if it's a safe https Matterport/Polycam/Kuula tour link, else null.
- * Prevents a malicious lister storing a javascript:/data: URL that would execute in the iframe.
+ * Returns the URL only if it's a safe same-origin `/tours/<slug>.html` concept model
+ * or an https Matterport/Polycam/Kuula tour link, else null.
+ * Prevents a malicious lister storing a javascript:/data: URL or arbitrary iframe origin.
  */
 export const safeTourUrl = (raw: string | undefined): string | null => {
   if (!raw) return null;
+  const trimmed = raw.trim();
+  if (isHostedInteractiveTourUrl(trimmed)) return trimmed;
   try {
-    const u = new URL(raw.trim());
+    const u = new URL(trimmed);
     const host = u.hostname.replace(/^www\./, '');
     const ok =
       u.protocol === 'https:' &&

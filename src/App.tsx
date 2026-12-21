@@ -69,6 +69,10 @@ import {
   priceProvenance,
   tourKind,
 } from './shared/utils/propertyFormatters';
+import {
+  InteractiveTourCatalogItem,
+  resolvePropertyDigitalTwinUrl,
+} from './lib/3d/interactive-tours';
 
 // Modular Feature Pages & Shell Components (Clean Architecture)
 import { SiteNavbar } from './features/layout/SiteNavbar';
@@ -147,6 +151,7 @@ export default function App() {
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [editingPropertyId, setEditingPropertyId] = useState<string | null>(null);
   const [paymentProperty, setPaymentProperty] = useState<Property | null>(null);
+  const [activeInteractiveTour, setActiveInteractiveTour] = useState<InteractiveTourCatalogItem | null>(null);
 
   // Clean reset state: zero demo/fixture properties injected into live inventory.
   const [properties, setProperties] = useState<Property[]>([]);
@@ -461,6 +466,7 @@ export default function App() {
       pushHash(page);
     }
     setCurrentPage(page);
+    setActiveInteractiveTour(null);
     setMobileMenuOpen(false);
     setShowNotifications(false);
     setShowProfileMenu(false);
@@ -684,7 +690,13 @@ export default function App() {
   const refreshProperties = useCallback(async () => {
     try {
       const snap = await getDocs(collection(db, 'properties'));
-      const fetched = snap.docs.map((d) => ({ id: d.id, ...d.data() })) as Property[];
+      const fetched = snap.docs.map((d) => {
+        const base = { id: d.id, ...d.data() } as Property;
+        const resolvedUrl = resolvePropertyDigitalTwinUrl(base);
+        return resolvedUrl && !base.digitalTwinUrl
+          ? { ...base, digitalTwinUrl: resolvedUrl }
+          : base;
+      });
       setProperties(fetched);
     } catch (err) {
       console.warn('Could not refresh properties from Neon database:', err);
@@ -1322,6 +1334,7 @@ export default function App() {
                 properties={publicProperties}
                 loading={loadingProps}
                 onView3D={open3D}
+                onOpenInteractiveTour={setActiveInteractiveTour}
                 onBrowse={() => handleNav('listings')}
                 isRtl={isRtl}
               />
@@ -1589,6 +1602,19 @@ export default function App() {
               </div>
             )}
           </main>
+
+          {activeInteractiveTour && (
+            <LoadErrorBoundary onClose={() => setActiveInteractiveTour(null)} isRtl={isRtl}>
+              <React.Suspense fallback={<Loading3DFallback />}>
+                <Property3DViewer
+                  tourUrl={safeTourUrl(activeInteractiveTour.url)}
+                  title={isRtl ? activeInteractiveTour.titleAr : activeInteractiveTour.titleEn}
+                  onClose={() => setActiveInteractiveTour(null)}
+                  isRtl={isRtl}
+                />
+              </React.Suspense>
+            </LoadErrorBoundary>
+          )}
 
           {/* Reshaped Sticky Property Comparison Bar & Side-by-Side Modal (hidden on chat/forms so it never overlaps inputs) */}
           {(showCompare ||

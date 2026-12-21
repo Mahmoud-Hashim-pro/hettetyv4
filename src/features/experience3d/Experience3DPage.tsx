@@ -25,11 +25,16 @@ import {
 } from '../../shared/utils/propertyFormatters';
 import { BrandButton } from '../../shared/ui/BrandButton';
 import { PropertyImage } from '../../shared/ui/PropertyImage';
+import {
+  HOSTED_INTERACTIVE_TOURS,
+  InteractiveTourCatalogItem,
+} from '../../lib/3d/interactive-tours';
 
 export interface Experience3DPageProps {
   properties: Property[];
   loading?: boolean;
   onView3D: (id: string) => void;
+  onOpenInteractiveTour?: (tour: InteractiveTourCatalogItem) => void;
   onBrowse: () => void;
   isRtl: boolean;
   limit?: number;
@@ -42,6 +47,7 @@ export const Experience3DPage: React.FC<Experience3DPageProps> = ({
   properties,
   loading = false,
   onView3D,
+  onOpenInteractiveTour,
   onBrowse,
   isRtl,
   limit,
@@ -184,6 +190,94 @@ export const Experience3DPage: React.FC<Experience3DPageProps> = ({
             : 'Select any unit and step into an interactive spatial showcase built from its real 3D scan, 360° panoramas, or photo gallery — orbit, zoom, and move across rooms from anywhere.'}
         </p>
       </div>
+
+      {/* Hosted Interactive 3D Concept Models Showcase (Full Page) */}
+      {isFullPage && onOpenInteractiveTour && HOSTED_INTERACTIVE_TOURS.length > 0 && (
+        <div
+          aria-labelledby="interactive-models-heading"
+          className="mb-12"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 mb-5 text-start">
+            <div>
+              <h2
+                id="interactive-models-heading"
+                className="text-xl sm:text-2xl font-heading font-black text-slate-900 dark:text-white flex items-center gap-2"
+              >
+                <Box size={20} className="text-accent-500 shrink-0" aria-hidden="true" />
+                <span>
+                  {isRtl
+                    ? 'مجسمات 3D تفاعلية (اتمشى جوه الوحدة)'
+                    : 'Interactive 3D Concept Models (Walk Inside)'}
+                </span>
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                {isRtl
+                  ? 'نماذج استرشادية تفاعلية بفصل الأدوار والتنقل بين الغرف — المقاسات والفرش تقريبية وليست مسحاً مترياً.'
+                  : 'Illustrative Three.js concept models with floor separation and room walkthroughs — approximate layout, not metric scans.'}
+              </p>
+            </div>
+            <span className="inline-flex items-center self-start sm:self-auto px-3 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
+              {isRtl ? `${HOSTED_INTERACTIVE_TOURS.length} مجسمات جاهزة` : `${HOSTED_INTERACTIVE_TOURS.length} models ready`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {HOSTED_INTERACTIVE_TOURS.map((model) => (
+              <article
+                key={model.id}
+                onClick={() => onOpenInteractiveTour(model)}
+                className="group relative h-72 sm:h-80 rounded-3xl overflow-hidden bg-brand-950 border border-slate-200/80 dark:border-slate-800 shadow-lg hover:shadow-2xl hover:shadow-brand-950/30 cursor-pointer transition-all duration-500 hover:-translate-y-1"
+              >
+                <img
+                  src={model.thumbnailUrl}
+                  alt={isRtl ? model.titleAr : model.titleEn}
+                  className="w-full h-full object-cover opacity-90 group-hover:opacity-100 group-hover:scale-105 transition-all duration-700 ease-out"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-brand-950 via-brand-950/50 to-black/20" />
+
+                <div className="absolute top-4 start-4 end-4 z-10 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black bg-accent-500/95 text-white border border-accent-300/40 shadow-md">
+                    <Box size={13} aria-hidden="true" />
+                    <span>{isRtl ? 'مجسم 3D تفاعلي' : 'Interactive 3D'}</span>
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-brand-950/80 backdrop-blur-md border border-amber-400/35 text-amber-200">
+                    {isRtl ? 'نموذج استرشادي' : 'Illustrative'}
+                  </span>
+                </div>
+
+                <div className="absolute bottom-3.5 inset-x-3.5 z-10 rounded-2xl bg-brand-950/80 backdrop-blur-xl border border-white/15 p-4 text-white text-start shadow-2xl">
+                  <p className="text-[11px] font-bold text-accent-300 mb-0.5">
+                    {isRtl ? model.projectAr : model.projectEn}
+                  </p>
+                  <h3 className="text-base sm:text-lg font-heading font-extrabold leading-snug mb-1 group-hover:text-accent-300 transition-colors">
+                    {isRtl ? model.titleAr : model.titleEn}
+                  </h3>
+                  <p className="text-xs text-slate-300 mb-3 line-clamp-1">
+                    {isRtl ? model.specsAr : model.specsEn}
+                  </p>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[11px] text-slate-300/90 line-clamp-1">
+                      {isRtl ? model.unitTypeAr : model.unitTypeEn}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenInteractiveTour(model);
+                      }}
+                      aria-label={`${isRtl ? 'استكشف المجسم 3D' : 'Explore 3D model'} — ${isRtl ? model.titleAr : model.titleEn}`}
+                      className="inline-flex items-center gap-1.5 shrink-0 bg-white text-brand-900 group-hover:bg-accent-500 group-hover:text-white text-xs font-black px-4 py-2 rounded-full transition-all duration-300 cursor-pointer focus:outline-none focus:ring-2 focus:ring-accent-400"
+                    >
+                      <PlayCircle size={14} aria-hidden="true" />
+                      <span>{isRtl ? 'استكشف المجسم' : 'Explore Model'}</span>
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Full-Page Spatial Capabilities Ribbon + Interactive Filter Bar */}
       {isFullPage && (

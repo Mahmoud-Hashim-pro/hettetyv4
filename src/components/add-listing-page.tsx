@@ -23,6 +23,7 @@ import {
   safeTourUrl,
   storagePathFromUrl,
 } from '../shared/utils/propertyFormatters';
+import { HOSTED_INTERACTIVE_TOURS } from '../lib/3d/interactive-tours';
 import {
   computeUploadDeadline,
   withStorageTimeout,
@@ -190,7 +191,7 @@ const storeDocument = async (file: File): Promise<string> =>
 /** Converts Arabic-Indic (٠-٩) and Persian (۰-۹) numerals to Latin 0-9. */
 const toLatinDigits = normalizeNumerals;
 
-/** True for a recognised virtual-tour link (Matterport / Polycam / Kuula) over strict HTTPS. */
+/** True for a recognised virtual-tour link (Matterport / Polycam / Kuula) or hosted `/tours/*.html` model. */
 const isLikelyTourUrl = (raw: string) => safeTourUrl(raw) !== null;
 
 export const AddListingPage = ({ onAdd, onAddMany, onUpdate, mode = 'create', initialProperty, t, isRtl, isAdmin, isSuperAdmin, defaultYallaSahel = false }: { onAdd: (prop: Omit<Property, 'id'>) => Promise<void>, onAddMany?: (props: Omit<Property, 'id'>[]) => Promise<void>, onUpdate?: (id: string, patch: Record<string, unknown>) => Promise<void>, mode?: 'create' | 'edit', initialProperty?: Property, t: any, isRtl: boolean, isAdmin: boolean, isSuperAdmin: boolean, defaultYallaSahel?: boolean }) => {
@@ -1660,23 +1661,51 @@ ${schemaInstructions}`;
                   </label>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">
                     {isRtl
-                      ? 'صوّر الوحدة بتطبيق Matterport أو Polycam والصق اللينك هنا — هيظهر كجولة كاملة تتمشى جواها.'
-                      : 'Scan the unit with Matterport or Polycam and paste the link — shown as a full walkthrough tour.'}
+                      ? 'صوّر الوحدة بـ Matterport أو Polycam والصق اللينك، أو اختر مجسّم 3D تفاعلي جاهز من بالأسفل.'
+                      : 'Paste a Matterport/Polycam/Kuula walkthrough link, or pick a hosted interactive 3D concept model below.'}
                   </p>
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     value={formData.digitalTwinUrl}
                     onChange={e => setFormData({ ...formData, digitalTwinUrl: e.target.value })}
-                    placeholder="https://my.matterport.com/show/?m=... | https://poly.cam/capture/..."
+                    placeholder="https://my.matterport.com/show/?m=... | /tours/chillout-park-townhouse-3d.html"
                     className={`w-full px-4 py-3 bg-slate-50 border rounded-xl focus:ring-2 outline-none transition-all text-slate-900 dark:text-white text-sm dark:bg-slate-800 ${
                       formData.digitalTwinUrl.trim() && !isLikelyTourUrl(formData.digitalTwinUrl)
                         ? 'border-amber-400 focus:ring-amber-400 dark:border-amber-500/60'
                         : 'border-slate-200 dark:border-slate-700 focus:ring-brand-500'
                     }`}
                   />
+                  {HOSTED_INTERACTIVE_TOURS.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                      <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        {isRtl ? 'مجسمات الموقع الجاهزة:' : 'Attach hosted 3D model:'}
+                      </span>
+                      {HOSTED_INTERACTIVE_TOURS.map((model) => {
+                        const selected = formData.digitalTwinUrl.trim() === model.url;
+                        return (
+                          <button
+                            key={model.id}
+                            type="button"
+                            onClick={() => setFormData({ ...formData, digitalTwinUrl: selected ? '' : model.url })}
+                            aria-pressed={selected}
+                            className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-brand-600 text-white border-brand-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-brand-400'
+                            }`}
+                          >
+                            {isRtl ? model.unitTypeAr : model.unitTypeEn} — {model.id === 'chillout-park-townhouse-3d' ? '185 m²' : isRtl ? 'غرفتين' : '2BR'}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   {formData.digitalTwinUrl.trim() && !isLikelyTourUrl(formData.digitalTwinUrl) && (
                     <p className="text-xs text-amber-600 dark:text-amber-400 mt-1.5">
-                      {isRtl ? '⚠️ اللينك لازم يكون من Matterport أو Polycam أو Kuula علشان الجولة تشتغل.' : '⚠️ Link should be a Matterport, Polycam or Kuula URL for the tour to load.'}
+                      {isRtl
+                        ? '⚠️ اللينك لازم يكون من Matterport أو Polycam أو Kuula أو مسار مجسم داخل الموقع (/tours/*.html).'
+                        : '⚠️ Link must be a Matterport, Polycam, Kuula URL, or a hosted /tours/*.html model path.'}
                     </p>
                   )}
                 </div>

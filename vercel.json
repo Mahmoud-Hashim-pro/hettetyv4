@@ -8,7 +8,7 @@
   },
   "rewrites": [
     {
-      "source": "/((?!api/|assets/).*)",
+      "source": "/((?!api/|assets/|tours/).*)",
       "destination": "/index.html"
     }
   ]

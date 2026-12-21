@@ -22,6 +22,7 @@ import { SpatialAiAssistant } from './3d/SpatialAiAssistant';
 import { RoomNavigation } from './3d/RoomNavigation';
 import { TourViewer } from './3d/TourViewer';
 import { isExternalTourUrl, isGaussianSplatUrl, isMeshAssetUrl } from '../lib/3d/spz-parser';
+import { isHostedInteractiveTourUrl } from '../lib/3d/interactive-tours';
 
 export {
   TourViewer,
@@ -520,6 +521,11 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
   const validImages = useMemo(() => (images || []).filter(Boolean), [images]);
   const validPanoramas = useMemo(() => (panoramas || []).filter(Boolean), [panoramas]);
   const rooms = useMemo(() => threeDTour?.rooms || [], [threeDTour]);
+  const safeInteractiveUrl = useMemo(
+    () => (isHostedInteractiveTourUrl(tourUrl) ? tourUrl!.trim() : null),
+    [tourUrl]
+  );
+  const externalTourUrl = safeInteractiveUrl ? null : tourUrl;
 
   // A real reconstructed 3D asset is a Gaussian splat, a mesh, or an external
   // digital twin. Room waypoints alone are navigation metadata, not a model of
@@ -543,8 +549,8 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
   const hasTourAsset = hasReal3DAsset || hasSpatialWaypoints || isReconstructionPending;
   const isWaypointPreviewOnly = !hasReal3DAsset && !isReconstructionPending && hasSpatialWaypoints;
 
-  const [mode, setMode] = useState<'tour' | 'pano' | 'depth'>(
-    hasTourAsset ? 'tour' : validPanoramas.length ? 'pano' : 'depth'
+  const [mode, setMode] = useState<'interactive' | 'tour' | 'pano' | 'depth'>(
+    safeInteractiveUrl ? 'interactive' : hasTourAsset ? 'tour' : validPanoramas.length ? 'pano' : 'depth'
   );
   const [activeRoomId, setActiveRoomId] = useState<string | null>(rooms[0]?.id || null);
   const activeRoom = useMemo(() => rooms.find(r => r.id === activeRoomId) || rooms[0], [rooms, activeRoomId]);
@@ -563,18 +569,19 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
 
   const next = () => { setIndex((i) => (i + 1) % list.length); setAutoRotate(true); };
   const prev = () => { setIndex((i) => (i === 0 ? list.length - 1 : i - 1)); setAutoRotate(true); };
-  const switchMode = (m: 'tour' | 'pano' | 'depth') => { setMode(m); setIndex(0); setAutoRotate(true); };
+  const switchMode = (m: 'interactive' | 'tour' | 'pano' | 'depth') => { setMode(m); setIndex(0); setAutoRotate(true); };
 
   useEffect(() => {
-    const nextMode = hasTourAsset ? 'tour' : validPanoramas.length ? 'pano' : 'depth';
+    const nextMode = safeInteractiveUrl ? 'interactive' : hasTourAsset ? 'tour' : validPanoramas.length ? 'pano' : 'depth';
     setMode(nextMode);
     setActiveRoomId(rooms[0]?.id || null);
     setIndex(0);
     setShowMeasure(false);
     setShowFloorPlan(false);
-  }, [threeDTour?.id, threeDTour?.assetUrl, hasTourAsset, validPanoramas.length, validImages.length, rooms]);
+  }, [safeInteractiveUrl, threeDTour?.id, threeDTour?.assetUrl, hasTourAsset, validPanoramas.length, validImages.length, rooms]);
 
   useEffect(() => {
+    if (mode === 'interactive') return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'ArrowRight') next();
       if (e.key === 'ArrowLeft') prev();
@@ -584,7 +591,7 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [list.length, mode]);
 
-  if (validImages.length === 0 && validPanoramas.length === 0 && !hasTourAsset) {
+  if (validImages.length === 0 && validPanoramas.length === 0 && !hasTourAsset && !safeInteractiveUrl) {
     return (
       <div
         ref={containerRef}
@@ -623,7 +630,9 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
         <div className="text-white pointer-events-auto">
           <h3 className="font-bold text-base sm:text-lg flex items-center gap-2">
             <Box size={20} className="text-accent-500" aria-hidden="true" />
-            {mode === 'tour'
+            {mode === 'interactive'
+              ? (isRtl ? 'مجسم 3D تفاعلي' : 'Interactive 3D Model')
+              : mode === 'tour'
               ? isWaypointPreviewOnly
                 ? (isRtl ? 'معاينة نقاط الغرف (ليست نموذجاً ثلاثي الأبعاد)' : 'Spatial Waypoints Preview')
                 : (isRtl ? 'جولة 3D تفاعلية' : '3D Spatial Walkthrough')
@@ -633,6 +642,11 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
           </h3>
           {/* Spatial Representation Level Tag */}
           <div className="flex items-center gap-2 mt-1">
+            {mode === 'interactive' && (
+              <span data-testid="level-tag-interactive" className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/40 text-[10px] font-bold">
+                {isRtl ? 'مجسم استرشادي تفاعلي — غير معاير مترياً' : 'Illustrative 3D Concept Model — not metric-calibrated'}
+              </span>
+            )}
             {mode === 'tour' && hasGaussianAsset && (
               <span data-testid="level-tag-3dgs" className="px-2 py-0.5 rounded-full bg-brand-500/20 text-brand-300 border border-brand-500/30 text-[10px] font-bold">
                 {isRtl ? 'المستوى 2: تجسيم فراغي 3DGS' : 'Level 2: 3DGS Spatial Scene'}
@@ -680,9 +694,9 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
         </button>
       </div>
 
-      {tourUrl && (
+      {externalTourUrl && (
         <a
-          href={tourUrl}
+          href={externalTourUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="absolute top-20 landscape:top-14 left-1/2 -translate-x-1/2 z-20 bg-brand-600 hover:bg-brand-700 text-white px-5 py-2.5 rounded-full text-sm font-bold shadow-lg flex items-center gap-2 focus:outline-none focus:ring-2 focus:ring-brand-400"
@@ -693,8 +707,21 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* Mode Switcher */}
-      {((hasTourAsset ? 1 : 0) + (validPanoramas.length > 0 ? 1 : 0) + (validImages.length > 0 ? 1 : 0)) > 1 && !tourUrl && (
+      {((safeInteractiveUrl ? 1 : 0) + (hasTourAsset ? 1 : 0) + (validPanoramas.length > 0 ? 1 : 0) + (validImages.length > 0 ? 1 : 0)) > 1 && !externalTourUrl && (
         <div className="absolute top-20 landscape:top-14 left-1/2 -translate-x-1/2 z-10 flex bg-white/10 backdrop-blur border border-white/20 rounded-full p-1 shadow-lg">
+          {safeInteractiveUrl && (
+            <button
+              type="button"
+              onClick={() => switchMode('interactive')}
+              aria-pressed={mode === 'interactive'}
+              aria-label={isRtl ? 'التبديل إلى المجسم التفاعلي 3D' : 'Switch to interactive 3D concept model'}
+              className={`min-h-[40px] px-4 py-2 rounded-full text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer focus:outline-none focus:ring-2 focus:ring-brand-400 ${
+                mode === 'interactive' ? 'bg-brand-600 text-white' : 'text-white/80 hover:text-white'
+              }`}
+            >
+              <Box size={14} aria-hidden="true" /> {isRtl ? 'مجسم 3D تفاعلي' : 'Interactive 3D'}
+            </button>
+          )}
           {hasTourAsset && (
             <button
               type="button"
@@ -741,7 +768,7 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* Room Waypoint Navigator Bar */}
-      {rooms.length > 0 && (
+      {mode !== 'interactive' && rooms.length > 0 && (
         <div className="absolute top-32 sm:top-28 start-1/2 -translate-x-1/2 z-20 flex items-center justify-center max-w-full px-4">
           <RoomNavigation
             rooms={rooms}
@@ -760,7 +787,7 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* Floating Floor Plan */}
-      {showFloorPlan && rooms.length > 0 && (
+      {mode !== 'interactive' && showFloorPlan && rooms.length > 0 && (
         <div className="absolute bottom-24 start-6 z-30 animate-fade-in">
           <FloorPlan
             rooms={rooms}
@@ -772,7 +799,7 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* Floating Measurement Tool */}
-      {showMeasure && (
+      {mode !== 'interactive' && showMeasure && (
         <div className="absolute bottom-24 end-6 z-30 animate-fade-in">
           <MeasurementTool
             isCalibrated={Boolean(
@@ -794,13 +821,27 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* In-Viewer Spatial AI Assistant */}
-      <SpatialAiAssistant
-        tour={threeDTour as any}
-        onNavigateToRoom={(roomId) => setActiveRoomId(roomId)}
-        isRtl={isRtl}
-      />
+      {mode !== 'interactive' && (
+        <SpatialAiAssistant
+          tour={threeDTour as any}
+          onNavigateToRoom={(roomId) => setActiveRoomId(roomId)}
+          isRtl={isRtl}
+        />
+      )}
 
-      {mode === 'tour' ? (
+      {mode === 'interactive' && safeInteractiveUrl ? (
+        <div className="flex-1 w-full h-full pt-20 sm:pt-24 bg-slate-950 relative">
+          <iframe
+            data-testid="interactive-tour-iframe"
+            src={safeInteractiveUrl}
+            title={title || (isRtl ? 'مجسم 3D تفاعلي' : 'Interactive 3D Concept Model')}
+            sandbox="allow-scripts"
+            allow="fullscreen"
+            allowFullScreen
+            className="w-full h-full border-0 bg-slate-950"
+          />
+        </div>
+      ) : mode === 'tour' ? (
         threeDTour && hasReal3DAsset ? (
           <div className="flex-1 w-full h-full relative">
             <TourViewer
@@ -928,7 +969,7 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
       )}
 
       {/* A large photo takes a moment; silence used to look like a broken viewer. */}
-      {loadState !== 'ready' && (
+      {mode !== 'interactive' && loadState !== 'ready' && (
         <div className="absolute inset-0 z-[5] flex flex-col items-center justify-center pointer-events-none text-white/80 gap-3">
           {loadState === 'loading' ? (
             <>
@@ -946,52 +987,56 @@ const Property3DViewer: React.FC<Property3DViewerProps> = ({ images = [], depthM
         </div>
       )}
 
-      <div className="absolute bottom-0 w-full p-4 sm:p-6 landscape:p-2 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 to-transparent z-10">
-        {list.length > 1 && (
-          <button
-            type="button"
-            onClick={prev}
-            aria-label={isRtl ? 'الصورة السابقة' : 'Previous image'}
-            className="min-w-[48px] min-h-[48px] bg-white/10 hover:bg-white/25 p-3 rounded-full text-white backdrop-blur border border-white/20 transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400"
-          >
-            <ChevronLeft size={22} aria-hidden="true" />
-          </button>
-        )}
-        <div className="text-white text-sm font-bold tracking-widest min-w-[64px] text-center select-none" aria-live="polite">
-          {index + 1} / {list.length}
-        </div>
-        {list.length > 1 && (
-          <button
-            type="button"
-            onClick={next}
-            aria-label={isRtl ? 'الصورة التالية' : 'Next image'}
-            className="min-w-[48px] min-h-[48px] bg-white/10 hover:bg-white/25 p-3 rounded-full text-white backdrop-blur border border-white/20 transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400"
-          >
-            <ChevronRight size={22} aria-hidden="true" />
-          </button>
-        )}
-        {mode === 'depth' && (
-          <button
-            type="button"
-            onClick={() => setAutoRotate((a) => !a)}
-            aria-label={isRtl ? 'تبديل التدوير التلقائي' : 'Toggle auto-rotate'}
-            aria-pressed={autoRotate}
-            className={`min-w-[48px] min-h-[48px] p-3 rounded-full backdrop-blur border transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400 ${
-              autoRotate ? 'bg-brand-600 border-brand-500 text-white' : 'bg-white/10 hover:bg-white/25 border-white/20 text-white'
-            }`}
-          >
-            <RotateCcw size={20} aria-hidden="true" />
-          </button>
-        )}
-      </div>
-      <p className="absolute bottom-24 landscape:bottom-14 w-full text-center text-white/80 text-xs pointer-events-none select-none flex items-center justify-center gap-2 px-4">
-        <Move3d size={14} aria-hidden="true" />
-        <span>
-          {mode === 'pano'
-            ? (isRtl ? 'اسحب للالتفاف 360° داخل الغرفة • عجلة الفأرة للتقريب' : 'Drag to look around 360° • Scroll to zoom')
-            : (isRtl ? 'اسحب لرؤية الصورة من زوايا مختلفة — دي معاينة مجسّمة للصورة نفسها، مش مسح للمكان' : 'Drag to view from other angles — this is a relief built from the photo, not a scan of the room')}
-        </span>
-      </p>
+      {mode !== 'interactive' && (
+        <>
+          <div className="absolute bottom-0 w-full p-4 sm:p-6 landscape:p-2 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 to-transparent z-10">
+            {list.length > 1 && (
+              <button
+                type="button"
+                onClick={prev}
+                aria-label={isRtl ? 'الصورة السابقة' : 'Previous image'}
+                className="min-w-[48px] min-h-[48px] bg-white/10 hover:bg-white/25 p-3 rounded-full text-white backdrop-blur border border-white/20 transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400"
+              >
+                <ChevronLeft size={22} aria-hidden="true" />
+              </button>
+            )}
+            <div className="text-white text-sm font-bold tracking-widest min-w-[64px] text-center select-none" aria-live="polite">
+              {index + 1} / {list.length}
+            </div>
+            {list.length > 1 && (
+              <button
+                type="button"
+                onClick={next}
+                aria-label={isRtl ? 'الصورة التالية' : 'Next image'}
+                className="min-w-[48px] min-h-[48px] bg-white/10 hover:bg-white/25 p-3 rounded-full text-white backdrop-blur border border-white/20 transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400"
+              >
+                <ChevronRight size={22} aria-hidden="true" />
+              </button>
+            )}
+            {mode === 'depth' && (
+              <button
+                type="button"
+                onClick={() => setAutoRotate((a) => !a)}
+                aria-label={isRtl ? 'تبديل التدوير التلقائي' : 'Toggle auto-rotate'}
+                aria-pressed={autoRotate}
+                className={`min-w-[48px] min-h-[48px] p-3 rounded-full backdrop-blur border transition-colors cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-brand-400 ${
+                  autoRotate ? 'bg-brand-600 border-brand-500 text-white' : 'bg-white/10 hover:bg-white/25 border-white/20 text-white'
+                }`}
+              >
+                <RotateCcw size={20} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <p className="absolute bottom-24 landscape:bottom-14 w-full text-center text-white/80 text-xs pointer-events-none select-none flex items-center justify-center gap-2 px-4">
+            <Move3d size={14} aria-hidden="true" />
+            <span>
+              {mode === 'pano'
+                ? (isRtl ? 'اسحب للالتفاف 360° داخل الغرفة • عجلة الفأرة للتقريب' : 'Drag to look around 360° • Scroll to zoom')
+                : (isRtl ? 'اسحب لرؤية الصورة من زوايا مختلفة — دي معاينة مجسّمة للصورة نفسها، مش مسح للمكان' : 'Drag to view from other angles — this is a relief built from the photo, not a scan of the room')}
+            </span>
+          </p>
+        </>
+      )}
     </div>
   );
 };
